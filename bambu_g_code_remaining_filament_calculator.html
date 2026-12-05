@@ -257,6 +257,38 @@
         </div>
 
         <input id="layerSlider" type="range" min="1" max="1" value="1" class="w-full bambu-slider" />
+
+        <!-- Realtime Tracking Controls -->
+        <div class="pt-2.5 border-t border-borderSubtle flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="btnRealtime" type="button" class="px-3 py-1.5 text-xs font-medium rounded-lg bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-200 transition-colors flex items-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed">
+              <span id="realtimeDot" class="w-2 h-2 rounded-full bg-gray-500"></span>
+              <span id="realtimeLabel">Start Realtime Tracking</span>
+            </button>
+
+            <div class="flex items-center gap-1.5 bg-bg border border-borderSubtle rounded-lg px-2 py-1">
+              <label for="realtimeSpeedSelect" class="text-[11px] text-gray-400 font-medium">Speed:</label>
+              <select id="realtimeSpeedSelect" class="bg-bg text-xs font-mono text-gray-200 focus:outline-none">
+                <option value="0.5">Silent (50%)</option>
+                <option value="1" selected>Standard (100%)</option>
+                <option value="1.24">Sport (124%)</option>
+                <option value="1.66">Ludicrous (166%)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="realtimeStatusBar" class="hidden flex-1 sm:max-w-md flex flex-col sm:items-end gap-1 font-mono text-[11px] tabular-nums">
+            <div class="flex items-center gap-2.5 text-gray-300">
+              <span id="realtimeSubLayerText" class="text-bambu font-semibold">L1 &middot; 0%</span>
+              <span class="text-gray-600">|</span>
+              <span id="realtimeTrackedText" class="text-gray-400">Live 0s</span>
+              <span class="hidden md:inline text-gray-500">&middot; Adjust layer anytime to re-sync</span>
+            </div>
+            <div class="w-full sm:w-56 h-1.5 bg-bg rounded-full overflow-hidden border border-borderSubtle">
+              <div id="realtimeSubLayerBar" class="h-full bg-bambu transition-all duration-300" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- Big Summary Readout Cards -->
@@ -375,12 +407,18 @@
         <div class="lg:col-span-2 bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
-              <h2 class="text-xs font-semibold uppercase tracking-wider text-gray-300">Filament Profile Across Layers</h2>
+              <div class="flex items-center gap-2">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-gray-300">Filament Profile Across Layers</h2>
+                <span id="chartLiveBadge" class="hidden inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-bambu/15 border border-bambu/40 text-bambu font-mono text-[10px] font-bold uppercase tracking-wider">
+                  <span class="w-1.5 h-1.5 rounded-full bg-bambu animate-pulse"></span>
+                  LIVE
+                </span>
+              </div>
               <p class="text-[11px] text-gray-500">Click or drag on the chart to scrub the current layer</p>
             </div>
             <div class="flex items-center gap-3 text-[11px] font-mono text-gray-400">
               <span class="flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-bambu inline-block"></span>Remaining (g)</span>
-              <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 bg-bambu/30 border border-bambu/50 inline-block rounded-xs"></span>Per-Layer (g)</span>
+              <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 bg-bambu/30 border border-bambu/50 inline-block rounded-sm"></span>Per-Layer (g)</span>
             </div>
           </div>
           <div id="chartContainer" class="bg-bg rounded-lg border border-borderSubtle overflow-hidden select-none touch-none" style="height: 260px; min-height: 260px; width: 100%; position: relative;">
@@ -530,8 +568,9 @@
     /**
      * Streaming Bambu / Orca / Prusa / Cura G-code parser.
      * Uses indexOf('\n') over 4MB decoded chunks to avoid large split() arrays,
-     * tracks Bambu HEADER/CONFIG/EXECUTABLE block flags explicitly, and performs
-     * a fast Z-height fallback pass if zero layer markers are found.
+     * tracks Bambu HEADER/CONFIG/EXECUTABLE block flags explicitly, simulates
+     * per-layer move-speed durations anchored to M73 R / header time, and
+     * performs a fast Z-height fallback pass if zero layer markers are found.
      */
     function createGcodeParser(buffer) {
       const t0 = performance.now();
@@ -1374,13 +1413,21 @@
     // Worker entry point
     if (typeof self !== 'undefined' && typeof window === 'undefined') {
       self.onmessage = function(e) {
-        const { buffer } = e.data;
-        const parser = createGcodeParser(buffer);
-        while (!parser.stepChunk((pct, lines) => self.postMessage({ type: 'progress', pct, lines }))) {
-          // Process synchronously inside worker thread
+        if (e.data && e.data.type === 'ping') {
+          self.postMessage({ type: 'pong' });
+          return;
         }
-        const data = parser.finalize();
-        self.postMessage({ type: 'done', data });
+        try {
+          const { buffer } = e.data;
+          const parser = createGcodeParser(buffer);
+          while (!parser.stepChunk((pct, lines) => self.postMessage({ type: 'progress', pct, lines }))) {
+            // Process synchronously inside worker thread
+          }
+          const data = parser.finalize();
+          self.postMessage({ type: 'done', data });
+        } catch (err) {
+          self.postMessage({ type: 'error', message: err && err.message ? err.message : String(err) });
+        }
       };
     }
   </script>
@@ -1389,8 +1436,21 @@
   <script>
     (() => {
       // =========================================================================
-      // 1. STATE
+      // 1. STATE & CONSTANTS
       // =========================================================================
+      const STORAGE_CUSTOM_SPOOLS = 'bambu_custom_spools_v1';
+
+      const BUILTIN_SPOOLS = [
+        { id: 'bambu_reusable_bare', name: 'Bambu Reusable (no cardboard/NFC)', weight: 210 },
+        { id: 'bambu_ht_bare', name: 'Bambu High-Temp (no cardboard/NFC)', weight: 219 },
+        { id: 'comgrow_plastic', name: 'Comgrow Plastic', weight: 188 },
+        { id: 'kingroon_plastic', name: 'Kingroon Plastic', weight: 139 },
+        { id: 'geeetech_plastic', name: 'Geeetech Plastic', weight: 113 },
+        { id: 'bambu_reusable_full', name: 'Bambu Reusable (w/ cardboard & NFC)', weight: 250 },
+        { id: 'bambu_ht_full', name: 'Bambu High-Temp (w/ cardboard & NFC)', weight: 250 },
+        { id: 'cardboard_generic', name: 'Cardboard Spool (generic)', weight: 200 },
+      ];
+
       const state = {
         fileName: '',
         fileSize: 0,
@@ -1402,6 +1462,13 @@
 
         maxLayer: 1,
         currentLayer: 1,
+        layerProgress: 0, // Fractional progress [0..1] within currentLayer during realtime tracking
+        realtimeActive: false,
+        realtimeAnchorMs: 0,
+        realtimeAnchorElapsedSec: 0,
+        realtimeStartedMs: 0,
+        realtimeSpeed: 1.0,
+
         slots: [],
         layerSec: null,
         suffixSec: null,
@@ -1412,10 +1479,13 @@
         headerTotalM: null,
         headerTotalLayers: null,
         diagnostics: null,
+
+        customSpools: [],
+        chartPlotBounds: { padL: 48, padR: 16, padT: 24, padB: 28, plotW: 1, plotH: 1 },
       };
 
       // =========================================================================
-      // 2. DOM REFERENCES
+      // 2. DOM ELEMENT REFERENCES
       // =========================================================================
       const el = {
         globalDragOverlay: document.getElementById('globalDragOverlay'),
@@ -1425,23 +1495,25 @@
         overlayProgressBar: document.getElementById('overlayProgressBar'),
         overlayProgressSub: document.getElementById('overlayProgressSub'),
 
+        plateSelectorWrap: document.getElementById('plateSelectorWrap'),
+        plateSelect: document.getElementById('plateSelect'),
+        btnSample: document.getElementById('btnSample'),
+        btnNewFile: document.getElementById('btnNewFile'),
+
+        statusBanner: document.getElementById('statusBanner'),
+        statusBannerText: document.getElementById('statusBannerText'),
+        statusBannerClose: document.getElementById('statusBannerClose'),
+
         dropzoneSection: document.getElementById('dropzoneSection'),
+        fileInput: document.getElementById('fileInput'),
         dropzoneIdle: document.getElementById('dropzoneIdle'),
         dropzoneProgress: document.getElementById('dropzoneProgress'),
         progressLabel: document.getElementById('progressLabel'),
         progressPct: document.getElementById('progressPct'),
         progressBar: document.getElementById('progressBar'),
         progressSub: document.getElementById('progressSub'),
-        fileInput: document.getElementById('fileInput'),
-        btnSample: document.getElementById('btnSample'),
-        btnNewFile: document.getElementById('btnNewFile'),
-        plateSelectorWrap: document.getElementById('plateSelectorWrap'),
-        plateSelect: document.getElementById('plateSelect'),
-        statusBanner: document.getElementById('statusBanner'),
-        statusBannerText: document.getElementById('statusBannerText'),
-        statusBannerClose: document.getElementById('statusBannerClose'),
-        dashboard: document.getElementById('dashboard'),
 
+        dashboard: document.getElementById('dashboard'),
         fileNameDisplay: document.getElementById('fileNameDisplay'),
         fileSizeDisplay: document.getElementById('fileSizeDisplay'),
         metaTotalLayers: document.getElementById('metaTotalLayers'),
@@ -1454,6 +1526,16 @@
         layerFraction: document.getElementById('layerFraction'),
         layerPctBadge: document.getElementById('layerPctBadge'),
 
+        btnRealtime: document.getElementById('btnRealtime'),
+        realtimeDot: document.getElementById('realtimeDot'),
+        realtimeLabel: document.getElementById('realtimeLabel'),
+        realtimeSpeedSelect: document.getElementById('realtimeSpeedSelect'),
+        realtimeStatusBar: document.getElementById('realtimeStatusBar'),
+        realtimeSubLayerText: document.getElementById('realtimeSubLayerText'),
+        realtimeSubLayerBar: document.getElementById('realtimeSubLayerBar'),
+        realtimeTrackedText: document.getElementById('realtimeTrackedText'),
+        chartLiveBadge: document.getElementById('chartLiveBadge'),
+
         metricRemGrams: document.getElementById('metricRemGrams'),
         metricRemMeters: document.getElementById('metricRemMeters'),
         metricTotalSub: document.getElementById('metricTotalSub'),
@@ -1464,22 +1546,26 @@
         barFilRem: document.getElementById('barFilRem'),
         metricLayerProgText: document.getElementById('metricLayerProgText'),
 
+        sanityVarianceBadge: document.getElementById('sanityVarianceBadge'),
         sanityComputed: document.getElementById('sanityComputed'),
         sanityHeader: document.getElementById('sanityHeader'),
-        sanityVarianceBadge: document.getElementById('sanityVarianceBadge'),
         sanityNote: document.getElementById('sanityNote'),
 
+        metricTimeSourceBadge: document.getElementById('metricTimeSourceBadge'),
         metricTimeRem: document.getElementById('metricTimeRem'),
         metricTimeElapsed: document.getElementById('metricTimeElapsed'),
         metricTimeTotal: document.getElementById('metricTimeTotal'),
-        metricTimeSourceBadge: document.getElementById('metricTimeSourceBadge'),
-        metricFinishTime: document.getElementById('metricFinishTime'),
         metricFinishDay: document.getElementById('metricFinishDay'),
+        metricFinishTime: document.getElementById('metricFinishTime'),
         metricTimePctLeft: document.getElementById('metricTimePctLeft'),
         metricLayerTime: document.getElementById('metricLayerTime'),
         metricAvgLayerTime: document.getElementById('metricAvgLayerTime'),
         metricCurrentLayerRef: document.getElementById('metricCurrentLayerRef'),
 
+        chartContainer: document.getElementById('chartContainer'),
+        chartCanvas: document.getElementById('profile-chart'),
+
+        spoolStatusBadge: document.getElementById('spoolStatusBadge'),
         spoolMeasured: document.getElementById('spoolMeasured'),
         spoolPresetSelect: document.getElementById('spoolPresetSelect'),
         btnAddSpoolToggle: document.getElementById('btnAddSpoolToggle'),
@@ -1492,16 +1578,13 @@
         spoolTare: document.getElementById('spoolTare'),
         spoolNetAvail: document.getElementById('spoolNetAvail'),
         spoolMargin: document.getElementById('spoolMargin'),
-        spoolStatusBadge: document.getElementById('spoolStatusBadge'),
 
-        chartContainer: document.getElementById('chartContainer'),
-        profileCanvas: document.getElementById('profile-chart'),
         slotTableBody: document.getElementById('slotTableBody'),
 
         diagToggle: document.getElementById('diagToggle'),
         diagChevron: document.getElementById('diagChevron'),
-        diagSummaryPill: document.getElementById('diagSummaryPill'),
         diagBody: document.getElementById('diagBody'),
+        diagSummaryPill: document.getElementById('diagSummaryPill'),
         diagMarkerSource: document.getElementById('diagMarkerSource'),
         diagTotalLines: document.getElementById('diagTotalLines'),
         diagExtrusionMoves: document.getElementById('diagExtrusionMoves'),
@@ -1512,116 +1595,70 @@
       };
 
       // =========================================================================
-      // 3. UTILITIES & SPOOL PRESET STORAGE
+      // 3. UTILITY & FORMATTING HELPERS
       // =========================================================================
-      const SPOOL_STORAGE_KEY = 'bambu_calc_custom_spools_v1';
-      const DEFAULT_SPOOL_PRESETS = [
-        { id: 'bbl_reusable_bare', name: 'Bambu Reusable (no cardboard/NFC)', tare: 210 },
-        { id: 'bbl_ht_bare', name: 'Bambu High-Temp (no cardboard/NFC)', tare: 219 },
-        { id: 'bbl_reusable_full', name: 'Bambu Reusable (with cardboard/NFC)', tare: 250 },
-        { id: 'bbl_ht_full', name: 'Bambu High-Temp (with cardboard/NFC)', tare: 250 },
-        { id: 'cardboard', name: 'Cardboard Spool', tare: 200 },
-        { id: 'comgrow_plastic', name: 'Comgrow Plastic', tare: 188 },
-        { id: 'kingroon_plastic', name: 'Kingroon Plastic', tare: 139 },
-        { id: 'geeetech_plastic', name: 'Geeetech Plastic', tare: 113 },
-      ];
-
-      function loadCustomSpools() {
-        try {
-          const raw = localStorage.getItem(SPOOL_STORAGE_KEY);
-          if (!raw) return [];
-          const parsed = JSON.parse(raw);
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
+      function mmToGrams(mm, diameter, density) {
+        const d = diameter > 0 ? diameter : 1.75;
+        const rho = density > 0 ? density : 1.24;
+        const areaMm2 = Math.PI * (d / 2) * (d / 2);
+        return (mm * areaMm2 / 1000.0) * rho;
       }
 
-      function saveCustomSpools(list) {
-        try {
-          localStorage.setItem(SPOOL_STORAGE_KEY, JSON.stringify(list));
-        } catch {
-          // Ignore storage quota or sandbox restrictions
-        }
+      function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return '0 B';
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
       }
 
-      let customSpools = loadCustomSpools();
-
-      function getAllSpoolPresets() {
-        return [...DEFAULT_SPOOL_PRESETS, ...customSpools];
-      }
-
-      function renderSpoolDropdown(selectedId = null) {
-        const all = getAllSpoolPresets();
-        const prev = selectedId || el.spoolPresetSelect.value || DEFAULT_SPOOL_PRESETS[0].id;
-        el.spoolPresetSelect.innerHTML = [
-          ...all.map(s => `<option value="${s.id}">${s.name} (${s.tare}g)</option>`),
-          `<option value="custom">Custom Tare Weight...</option>`
-        ].join('');
-
-        const match = all.find(s => s.id === prev);
-        if (match) {
-          el.spoolPresetSelect.value = match.id;
-          el.spoolTare.value = match.tare;
-        } else {
-          el.spoolPresetSelect.value = 'custom';
-        }
-        updateDeleteSpoolButton();
-      }
-
-      function updateDeleteSpoolButton() {
-        const val = el.spoolPresetSelect.value;
-        const isCustomSaved = customSpools.some(s => s.id === val);
-        el.btnDeleteSpool.classList.toggle('hidden', !isCustomSaved);
-      }
-
-      function formatDuration(totalSec) {
-        if (!isFinite(totalSec) || totalSec <= 0) return '0s';
-        const s = Math.round(totalSec);
+      function formatDuration(sec) {
+        if (!isFinite(sec) || sec < 0) return '--';
+        const s = Math.round(sec);
+        if (s < 60) return `${s}s`;
         const d = Math.floor(s / 86400);
         const h = Math.floor((s % 86400) / 3600);
         const m = Math.floor((s % 3600) / 60);
         const remS = s % 60;
         if (d > 0) return `${d}d ${h}h ${m}m`;
         if (h > 0) return `${h}h ${m}m`;
-        if (m > 0) return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
-        return `${remS}s`;
+        return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
       }
 
       function formatFinishTime(remSec) {
         const now = new Date();
-        const finish = new Date(now.getTime() + Math.max(0, remSec) * 1000);
-        const timeStr = finish.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        const fin = new Date(now.getTime() + Math.max(0, remSec) * 1000);
+        const timeStr = fin.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-        const finishStart = new Date(finish.getFullYear(), finish.getMonth(), finish.getDate()).getTime();
-        const dayDiff = Math.round((finishStart - todayStart) / 86400000);
+        const finStart = new Date(fin.getFullYear(), fin.getMonth(), fin.getDate()).getTime();
+        const dayDiff = Math.round((finStart - todayStart) / 86400000);
 
-        let dayLabel;
-        if (dayDiff === 0) {
-          dayLabel = 'TODAY';
-        } else if (dayDiff === 1) {
+        let dayLabel = 'TODAY';
+        if (dayDiff === 1) {
           dayLabel = 'TOMORROW';
-        } else {
-          dayLabel = finish.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }).toUpperCase();
+        } else if (dayDiff > 1) {
+          dayLabel = fin.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }).toUpperCase();
         }
         return { timeStr, dayLabel };
       }
 
-      function showBanner(msg, type = 'error') {
+      function showBanner(msg, type = 'info') {
         el.statusBannerText.textContent = msg;
         el.statusBanner.classList.remove(
           'hidden',
-          'bg-redDeficit/15', 'border-redDeficit/40', 'text-red-300',
-          'bg-amberWarn/15', 'border-amberWarn/40', 'text-amber-300',
-          'bg-bambu/15', 'border-bambu/40', 'text-bambu'
+          'bg-red-500/10', 'border-red-500/40', 'text-red-300',
+          'bg-amber-500/10', 'border-amber-500/40', 'text-amber-300',
+          'bg-bambu/15', 'border-bambu/40', 'text-bambu',
+          'bg-surface', 'border-borderSubtle', 'text-gray-200'
         );
-        if (type === 'warn') {
-          el.statusBanner.classList.add('bg-amberWarn/15', 'border-amberWarn/40', 'text-amber-300');
+        if (type === 'error') {
+          el.statusBanner.classList.add('bg-red-500/10', 'border-red-500/40', 'text-red-300');
+        } else if (type === 'warn') {
+          el.statusBanner.classList.add('bg-amber-500/10', 'border-amber-500/40', 'text-amber-300');
         } else if (type === 'success') {
           el.statusBanner.classList.add('bg-bambu/15', 'border-bambu/40', 'text-bambu');
         } else {
-          el.statusBanner.classList.add('bg-redDeficit/15', 'border-redDeficit/40', 'text-red-300');
+          el.statusBanner.classList.add('bg-surface', 'border-borderSubtle', 'text-gray-200');
         }
       }
 
@@ -1629,213 +1666,401 @@
         el.statusBanner.classList.add('hidden');
       }
 
-      function formatBytes(bytes) {
-        if (!bytes) return '0 B';
-        const k = 1024;
-        const sizes = ['B', 'KB', 'MB', 'GB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
-      }
-
-      function mmToGrams(mm, diameter, density) {
-        return (mm * Math.PI * Math.pow(diameter / 2, 2) / 1000) * density;
-      }
-
-      function setProgress(pct, label, sub = '') {
-        const clamped = Math.min(100, Math.max(0, pct));
-        const pctText = `${Math.round(clamped)}%`;
-
-        el.parseOverlay.classList.remove('hidden');
-        el.overlayProgressBar.style.width = `${clamped}%`;
-        el.overlayProgressPct.textContent = pctText;
-        if (label) el.overlayProgressLabel.textContent = label;
-        el.overlayProgressSub.textContent = sub;
-
-        el.dropzoneIdle.classList.add('hidden');
-        el.dropzoneProgress.classList.remove('hidden');
-        el.progressBar.style.width = `${clamped}%`;
-        el.progressPct.textContent = pctText;
-        if (label) el.progressLabel.textContent = label;
-        el.progressSub.textContent = sub;
+      function showProgress(label, pct, sub = '') {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const dashboardVisible = !el.dashboard.classList.contains('hidden');
+        if (dashboardVisible) {
+          el.parseOverlay.classList.remove('hidden');
+          el.overlayProgressLabel.textContent = label;
+          el.overlayProgressPct.textContent = `${clamped}%`;
+          el.overlayProgressBar.style.width = `${clamped}%`;
+          el.overlayProgressSub.textContent = sub;
+        } else {
+          el.dropzoneIdle.classList.add('hidden');
+          el.dropzoneProgress.classList.remove('hidden');
+          el.progressLabel.textContent = label;
+          el.progressPct.textContent = `${clamped}%`;
+          el.progressBar.style.width = `${clamped}%`;
+          el.progressSub.textContent = sub;
+        }
       }
 
       function resetDropzoneUI() {
         el.parseOverlay.classList.add('hidden');
         el.dropzoneProgress.classList.add('hidden');
         el.dropzoneIdle.classList.remove('hidden');
+        el.progressBar.style.width = '0%';
+        el.overlayProgressBar.style.width = '0%';
       }
 
       // =========================================================================
-      // 4. WORKER LOADER + AUTOMATIC MAIN-THREAD CHUNKED FALLBACK
+      // 4. PARSER EXECUTION (WEB WORKER + MAIN-THREAD CHUNKED FALLBACK)
       // =========================================================================
-      let activeWorker = null;
+      let mainThreadCreateParser = null;
 
-      function parseBufferMainThread(arrayBuffer) {
+      function getMainThreadParserFactory() {
+        if (!mainThreadCreateParser) {
+          const src = document.getElementById('gcode-worker').textContent;
+          const factory = new Function(`${src}\nreturn createGcodeParser;`);
+          mainThreadCreateParser = factory();
+        }
+        return mainThreadCreateParser;
+      }
+
+      function parseOnMainThread(buffer, onProgress) {
         return new Promise((resolve, reject) => {
           try {
-            const workerSource = document.getElementById('gcode-worker').textContent;
-            const factory = new Function(workerSource + '\nreturn createGcodeParser;');
-            const createGcodeParser = factory();
-            const parser = createGcodeParser(arrayBuffer);
+            state.engine = 'Main Thread (Chunked Fallback)';
+            const createParser = getMainThreadParserFactory();
+            const parser = createParser(buffer);
 
-            function nextTick() {
-              const done = parser.stepChunk((pct, lines) => {
-                const sub = lines ? `${state.fileName} (${lines.toLocaleString()} lines)` : state.fileName;
-                setProgress(pct, 'Parsing G-code (Main Thread)...', sub);
-              });
-              if (done) {
-                state.engine = 'Main Thread';
-                resolve(parser.finalize());
-              } else {
-                setTimeout(nextTick, 0);
+            function nextSlice() {
+              try {
+                const done = parser.stepChunk(onProgress);
+                if (done) {
+                  resolve(parser.finalize());
+                } else {
+                  setTimeout(nextSlice, 0);
+                }
+              } catch (err) {
+                reject(err);
               }
             }
-            nextTick();
+            setTimeout(nextSlice, 0);
           } catch (err) {
             reject(err);
           }
         });
       }
 
-      function parseBuffer(arrayBuffer) {
+      function parseGcodeBuffer(buffer, onProgress) {
         return new Promise((resolve, reject) => {
-          if (activeWorker) {
-            activeWorker.terminate();
-            activeWorker = null;
-          }
-
-          let workerUrl = null;
-          let worker = null;
-          try {
-            const workerSource = document.getElementById('gcode-worker').textContent;
-            const blob = new Blob([workerSource], { type: 'application/javascript' });
-            workerUrl = URL.createObjectURL(blob);
-            worker = new Worker(workerUrl);
-          } catch (err) {
-            if (workerUrl) URL.revokeObjectURL(workerUrl);
-            parseBufferMainThread(arrayBuffer).then(resolve).catch(reject);
+          if (typeof Worker === 'undefined') {
+            parseOnMainThread(buffer, onProgress).then(resolve, reject);
             return;
           }
 
-          activeWorker = worker;
-          state.engine = 'Web Worker';
+          let worker = null;
+          let workerUrl = null;
+          let settled = false;
+          let started = false;
+          let pingTimer = null;
+
+          function cleanup() {
+            if (pingTimer) {
+              clearTimeout(pingTimer);
+              pingTimer = null;
+            }
+            if (worker) {
+              try { worker.terminate(); } catch (_) {}
+              worker = null;
+            }
+            if (workerUrl) {
+              try { URL.revokeObjectURL(workerUrl); } catch (_) {}
+              workerUrl = null;
+            }
+          }
+
+          function fallback() {
+            if (settled) return;
+            cleanup();
+            parseOnMainThread(buffer, onProgress).then(
+              res => { settled = true; resolve(res); },
+              err => { settled = true; reject(err); }
+            );
+          }
+
+          try {
+            const workerSrc = document.getElementById('gcode-worker').textContent;
+            const blob = new Blob([workerSrc], { type: 'application/javascript' });
+            workerUrl = URL.createObjectURL(blob);
+            worker = new Worker(workerUrl);
+          } catch (_) {
+            fallback();
+            return;
+          }
+
+          pingTimer = setTimeout(() => {
+            if (!started && !settled) fallback();
+          }, 800);
 
           worker.onmessage = (e) => {
-            if (e.data.type === 'progress') {
-              const sub = e.data.lines ? `${state.fileName} (${e.data.lines.toLocaleString()} lines)` : state.fileName;
-              setProgress(e.data.pct, 'Parsing G-code...', sub);
-            } else if (e.data.type === 'done') {
-              URL.revokeObjectURL(workerUrl);
-              worker.terminate();
-              activeWorker = null;
-              resolve(e.data.data);
+            if (settled) return;
+            const msg = e.data;
+            if (!msg) return;
+            if (msg.type === 'pong') {
+              started = true;
+              if (pingTimer) {
+                clearTimeout(pingTimer);
+                pingTimer = null;
+              }
+              state.engine = 'Web Worker';
+              // Transfer ArrayBuffer cleanly after worker handshake confirms execution
+              worker.postMessage({ buffer }, [buffer]);
+            } else if (msg.type === 'progress') {
+              if (onProgress) onProgress(msg.pct, msg.lines);
+            } else if (msg.type === 'done') {
+              settled = true;
+              cleanup();
+              resolve(msg.data);
+            } else if (msg.type === 'error') {
+              settled = true;
+              cleanup();
+              reject(new Error(msg.message || 'Worker parse error'));
             }
           };
 
           worker.onerror = () => {
-            URL.revokeObjectURL(workerUrl);
-            worker.terminate();
-            activeWorker = null;
-            parseBufferMainThread(arrayBuffer).then(resolve).catch(reject);
+            if (!started && !settled) {
+              fallback();
+            } else if (!settled) {
+              settled = true;
+              cleanup();
+              reject(new Error('Web Worker failed while parsing G-code.'));
+            }
           };
 
-          worker.postMessage({ buffer: arrayBuffer });
+          // Ping worker first so buffer is never detached if worker is blocked on file://
+          try {
+            worker.postMessage({ type: 'ping' });
+          } catch (_) {
+            fallback();
+          }
         });
       }
 
       // =========================================================================
-      // 5. FILE LOADING (.gcode, .gcode.3mf, .3mf)
+      // 5. FILE LOADING, 3MF EXTRACTION & SAMPLE GENERATOR
       // =========================================================================
       async function handleFile(file) {
-        hideBanner();
         if (!file) return;
-        const nameLower = file.name.toLowerCase();
-        if (!nameLower.endsWith('.gcode') && !nameLower.endsWith('.3mf')) {
-          showBanner('Unsupported file type. Please select a .gcode, .gcode.3mf, or .3mf file.');
-          return;
-        }
+        hideBanner();
+        stopRealtime();
 
-        state.fileName = file.name;
-        state.fileSize = file.size;
+        const name = file.name || 'unnamed.gcode';
+        const lower = name.toLowerCase();
+        state.fileName = name;
+        state.fileSize = file.size || 0;
         state.zipInstance = null;
         state.plateNames = [];
         state.activePlate = '';
         el.plateSelectorWrap.classList.add('hidden');
         el.plateSelectorWrap.classList.remove('flex');
 
-        el.dropzoneSection.classList.remove('hidden');
-        setProgress(5, 'Reading file...', `${file.name} (${formatBytes(file.size)})`);
-
         try {
-          if (nameLower.endsWith('.3mf')) {
-            if (typeof JSZip === 'undefined') {
-              throw new Error('JSZip failed to load. Check your internet connection.');
-            }
-            setProgress(15, 'Extracting .3mf archive...', file.name);
-            const zip = await JSZip.loadAsync(file);
-            const plates = Object.keys(zip.files)
-              .filter(n => /^Metadata\/plate_\d+\.gcode$/i.test(n) && !zip.files[n].dir)
-              .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+          showProgress('Reading file...', 5, name);
+          const arrayBuffer = await file.arrayBuffer();
 
-            if (plates.length === 0) {
-              throw new Error('No Metadata/plate_*.gcode found inside this .3mf archive. Export a sliced .gcode.3mf from Bambu Studio.');
+          if (lower.endsWith('.3mf')) {
+            if (typeof JSZip === 'undefined') {
+              throw new Error('JSZip failed to load. Check your internet connection or export a plain .gcode file.');
+            }
+            showProgress('Inspecting 3MF archive...', 15, name);
+            const zip = await JSZip.loadAsync(arrayBuffer);
+            const gcodes = Object.keys(zip.files)
+              .filter(p => !zip.files[p].dir && /^Metadata\/plate_\d+\.gcode$/i.test(p))
+              .sort((a, b) => {
+                const na = parseInt((a.match(/plate_(\d+)/i) || [])[1] || '0', 10);
+                const nb = parseInt((b.match(/plate_(\d+)/i) || [])[1] || '0', 10);
+                return na - nb;
+              });
+
+            // Fallback: any .gcode inside the archive
+            const candidates = gcodes.length
+              ? gcodes
+              : Object.keys(zip.files).filter(p => !zip.files[p].dir && p.toLowerCase().endsWith('.gcode'));
+
+            if (!candidates.length) {
+              throw new Error('No sliced .gcode file found inside this .3mf archive. Export as ".gcode.3mf" (Export plate sliced file) or ".gcode" from Bambu Studio.');
             }
 
             state.zipInstance = zip;
-            state.plateNames = plates;
+            state.plateNames = candidates;
 
-            // Default to plate 1 or first non-empty plate
-            let defaultPlate = plates[0];
-            for (const p of plates) {
-              const info = zip.files[p];
-              if (info && info._data && info._data.uncompressedSize > 0) {
-                defaultPlate = p;
-                break;
-              }
-            }
-
-            if (plates.length > 1) {
-              el.plateSelect.innerHTML = plates.map(p => {
-                const label = p.replace(/^Metadata\//i, '').replace(/\.gcode$/i, '');
-                return `<option value="${p}" ${p === defaultPlate ? 'selected' : ''}>${label}</option>`;
-              }).join('');
+            if (candidates.length > 1) {
+              el.plateSelect.innerHTML = '';
+              candidates.forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p;
+                opt.textContent = p.replace(/^Metadata\//i, '');
+                el.plateSelect.appendChild(opt);
+              });
               el.plateSelectorWrap.classList.remove('hidden');
               el.plateSelectorWrap.classList.add('flex');
             }
 
-            await loadPlateFromZip(defaultPlate);
+            await loadPlateFromZip(candidates[0]);
           } else {
-            const buffer = await file.arrayBuffer();
-            const parsed = await parseBuffer(buffer);
+            const parsed = await parseGcodeBuffer(arrayBuffer, (pct, lines) => {
+              showProgress('Parsing G-code...', pct, `${lines.toLocaleString()} lines processed`);
+            });
             applyParsedData(parsed);
           }
         } catch (err) {
           resetDropzoneUI();
-          showBanner(err.message || 'Failed to parse file.');
+          showBanner(err && err.message ? err.message : 'Failed to parse file.', 'error');
         }
       }
 
       async function loadPlateFromZip(platePath) {
-        if (!state.zipInstance) return;
-        state.activePlate = platePath;
-        el.dropzoneSection.classList.remove('hidden');
-        setProgress(25, `Extracting ${platePath.replace(/^Metadata\//i, '')}...`, state.fileName);
+        if (!state.zipInstance || !platePath) return;
         try {
-          const buffer = await state.zipInstance.file(platePath).async('arraybuffer');
-          const parsed = await parseBuffer(buffer);
+          hideBanner();
+          stopRealtime();
+          state.activePlate = platePath;
+          const label = platePath.replace(/^Metadata\//i, '');
+          showProgress(`Extracting ${label}...`, 20, state.fileName);
+
+          const entry = state.zipInstance.file(platePath);
+          if (!entry) throw new Error(`Plate "${platePath}" not found in archive.`);
+
+          const gcodeBuffer = await entry.async('arraybuffer', (meta) => {
+            if (meta && typeof meta.percent === 'number') {
+              showProgress(`Extracting ${label}...`, Math.round(meta.percent * 0.4), state.fileName);
+            }
+          });
+
+          const parsed = await parseGcodeBuffer(gcodeBuffer, (pct, lines) => {
+            showProgress(`Parsing ${label}...`, 40 + Math.round(pct * 0.6), `${lines.toLocaleString()} lines processed`);
+          });
           applyParsedData(parsed);
         } catch (err) {
           resetDropzoneUI();
-          showBanner(err.message || 'Failed to extract plate from .3mf archive.');
+          showBanner(err && err.message ? err.message : 'Failed to extract plate from 3MF.', 'error');
+        }
+      }
+
+      function generateSampleGcodeBuffer() {
+        const totalLayers = 250;
+        const totalEstSec = 4 * 3600 + 12 * 60; // 4h 12m
+        const lines = [];
+
+        // Bambu Studio Header Block (comes before CONFIG and EXECUTABLE)
+        lines.push('; HEADER_BLOCK_START');
+        lines.push('; BambuStudio 01.10.01.50');
+        lines.push(`; total layer number: ${totalLayers}`);
+        lines.push('; total filament length [mm] : 51120.4, 10099.6');
+        lines.push('; total filament weight [g] : 152.45, 30.85');
+        lines.push('; total estimated time: 4h 12m 0s');
+        lines.push('; HEADER_BLOCK_END');
+        lines.push('');
+
+        // Bambu Studio Config Block
+        lines.push('; CONFIG_BLOCK_START');
+        lines.push('; filament_density: 1.24, 1.27');
+        lines.push('; filament_diameter: 1.75, 1.75');
+        lines.push('; filament_type = PLA;PETG');
+        lines.push('; filament_colour = #00AE42;#38BDF8');
+        lines.push('; CONFIG_BLOCK_END');
+        lines.push('');
+
+        // Executable G-code Block
+        lines.push('; EXECUTABLE_BLOCK_START');
+        lines.push('M83');
+        lines.push('G90');
+        lines.push('G28');
+        lines.push('T0');
+        // Prime line at layer 0
+        lines.push('G1 X20 Y10 Z0.28 F6000');
+        lines.push('G1 X180 Y10 E18.5 F1800');
+
+        // Precompute realistic layer weightings so M73 R matches geometric shape
+        const layerWeights = new Float64Array(totalLayers + 1);
+        let weightSum = 0;
+        for (let l = 1; l <= totalLayers; l++) {
+          let w = 1.0;
+          if (l <= 30) {
+            // Solid dense base
+            w = 1.45 - (l / 30) * 0.25;
+          } else if (l <= 140) {
+            // Main body with periodic internal ribs
+            w = 0.95 + 0.28 * Math.sin((l - 30) * 0.14);
+          } else if (l <= 215) {
+            // Tapering upper shell + accent band
+            w = 0.88 - ((l - 140) / 75) * 0.35 + (l >= 150 && l <= 185 ? 0.22 : 0);
+          } else {
+            // Top cap & boss
+            w = 0.55 - ((l - 215) / 35) * 0.28;
+          }
+          layerWeights[l] = Math.max(0.2, w);
+          weightSum += layerWeights[l];
+        }
+
+        let remSec = totalEstSec;
+        let currentTool = 0;
+
+        for (let l = 1; l <= totalLayers; l++) {
+          const z = (0.20 * l).toFixed(2);
+          const remMin = Math.max(0, Math.round(remSec / 60));
+          lines.push('; CHANGE_LAYER');
+          lines.push(`; layer num/total_layer_count: ${l}/${totalLayers}`);
+          lines.push(`M73 L${l} R${remMin}`);
+          lines.push(`G0 X50 Y50 Z${z} F12000`);
+
+          const w = layerWeights[l];
+          const primaryE = 215 * w;
+          const segments = 6;
+          const segE = (primaryE / segments).toFixed(4);
+          const side = (45 + 35 * w).toFixed(1);
+
+          if (currentTool !== 0) {
+            lines.push('T0');
+            currentTool = 0;
+          }
+          for (let s = 0; s < segments; s++) {
+            const x = s % 2 === 0 ? side : '50.0';
+            const y = (50 + s * 12).toFixed(1);
+            lines.push(`G1 X${x} Y${y} E${segE} F4800`);
+          }
+
+          // Secondary PETG accent / support interface on layers 90..195
+          if (l >= 90 && l <= 195) {
+            lines.push('T1');
+            currentTool = 1;
+            const accentE = (95 * w).toFixed(4);
+            lines.push(`G1 X120.0 Y110.0 E${accentE} F3600`);
+          }
+
+          remSec -= totalEstSec * (w / weightSum);
+        }
+
+        lines.push('; EXECUTABLE_BLOCK_END');
+        return new TextEncoder().encode(lines.join('\n')).buffer;
+      }
+
+      async function loadSamplePrint() {
+        try {
+          hideBanner();
+          stopRealtime();
+          el.plateSelectorWrap.classList.add('hidden');
+          el.plateSelectorWrap.classList.remove('flex');
+          state.zipInstance = null;
+          state.plateNames = [];
+          state.activePlate = '';
+
+          const buf = generateSampleGcodeBuffer();
+          state.fileName = 'sample_bambu_h2d_bracket.gcode';
+          state.fileSize = buf.byteLength;
+
+          showProgress('Parsing sample print...', 35, state.fileName);
+          const parsed = await parseGcodeBuffer(buf, (pct, lines) => {
+            showProgress('Parsing sample print...', pct, `${lines.toLocaleString()} lines processed`);
+          });
+          applyParsedData(parsed, 62);
+        } catch (err) {
+          resetDropzoneUI();
+          showBanner(err && err.message ? err.message : 'Failed to load sample print.', 'error');
         }
       }
 
       function applyParsedData(parsed, initialLayer = null) {
+        stopRealtime();
         state.maxLayer = parsed.maxLayer;
         const defaultLayer = initialLayer !== null
           ? initialLayer
           : Math.round(parsed.maxLayer * 0.4);
         state.currentLayer = Math.min(Math.max(1, defaultLayer), parsed.maxLayer);
+        state.layerProgress = 0;
         state.slots = parsed.slots;
         state.layerSec = parsed.layerSec || null;
         state.suffixSec = parsed.suffixSec || null;
@@ -1865,25 +2090,146 @@
         el.layerInput.max = state.maxLayer;
         el.layerSlider.max = state.maxLayer;
         el.layerSlider.disabled = state.maxLayer <= 1;
+        el.btnRealtime.disabled = !(state.totalPrintSec > 0);
 
         updateDiagnosticsPanel();
         buildSlotTable();
+        updateRealtimeUI();
         setLayer(state.currentLayer);
         requestAnimationFrame(() => drawChart());
       }
 
       // =========================================================================
-      // 6. O(1) CALCULATIONS & DASHBOARD UPDATES
+      // 6. O(1) CALCULATIONS, REALTIME TRACKING & DASHBOARD UPDATES
       // =========================================================================
-      function computeMetricsForLayer(layer) {
+      let realtimeTimerId = null;
+
+      function getRemainingSecAt(layer, progress = 0) {
+        if (!state.suffixSec || state.totalPrintSec <= 0) return 0;
+        const baseRem = state.suffixSec[layer] || 0;
+        const curSec = (state.layerSec && state.layerSec[layer]) || 0;
+        return Math.max(0, baseRem - curSec * progress);
+      }
+
+      function getElapsedSecAt(layer, progress = 0) {
+        if (state.totalPrintSec <= 0) return 0;
+        return Math.max(0, state.totalPrintSec - getRemainingSecAt(layer, progress));
+      }
+
+      function locatePositionByElapsedSec(targetElapsedSec) {
+        if (state.totalPrintSec <= 0 || !state.suffixSec) {
+          return { layer: state.currentLayer, progress: 0, done: false };
+        }
+        if (targetElapsedSec >= state.totalPrintSec) {
+          return { layer: state.maxLayer, progress: 1, done: true };
+        }
+        if (targetElapsedSec <= 0) {
+          return { layer: 1, progress: 0, done: false };
+        }
+
+        const targetRemSec = state.totalPrintSec - targetElapsedSec;
+        // Binary search on monotonically non-increasing suffixSec[1..maxLayer]
+        let lo = 1;
+        let hi = state.maxLayer;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if ((state.suffixSec[mid] || 0) >= targetRemSec) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+
+        const lyr = lo;
+        const lSec = (state.layerSec && state.layerSec[lyr]) || 0;
+        const baseRem = state.suffixSec[lyr] || 0;
+        const progress = lSec > 0
+          ? Math.max(0, Math.min(0.9999, (baseRem - targetRemSec) / lSec))
+          : 0;
+        return { layer: lyr, progress, done: false };
+      }
+
+      function reanchorRealtime() {
+        state.realtimeAnchorMs = Date.now();
+        state.realtimeAnchorElapsedSec = getElapsedSecAt(state.currentLayer, state.layerProgress);
+      }
+
+      function updateRealtimeUI() {
+        if (state.realtimeActive) {
+          el.btnRealtime.classList.remove('bg-bg', 'border-borderSubtle', 'text-gray-200');
+          el.btnRealtime.classList.add('bg-bambu/15', 'border-bambu/50', 'text-bambu');
+          el.realtimeDot.className = 'w-2 h-2 rounded-full bg-bambu animate-pulse';
+          el.realtimeLabel.textContent = 'Live Tracking (Pause)';
+          el.realtimeStatusBar.classList.remove('hidden');
+          el.chartLiveBadge.classList.remove('hidden');
+        } else {
+          el.btnRealtime.classList.remove('bg-bambu/15', 'border-bambu/50', 'text-bambu');
+          el.btnRealtime.classList.add('bg-bg', 'border-borderSubtle', 'text-gray-200');
+          el.realtimeDot.className = 'w-2 h-2 rounded-full bg-gray-500';
+          el.realtimeLabel.textContent = 'Start Realtime Tracking';
+          el.realtimeStatusBar.classList.add('hidden');
+          el.chartLiveBadge.classList.add('hidden');
+        }
+      }
+
+      function tickRealtime() {
+        if (!state.realtimeActive) return;
+        const now = Date.now();
+        const wallDeltaSec = Math.max(0, (now - state.realtimeAnchorMs) / 1000);
+        const targetElapsed = state.realtimeAnchorElapsedSec + wallDeltaSec * state.realtimeSpeed;
+        const pos = locatePositionByElapsedSec(targetElapsed);
+
+        state.currentLayer = pos.layer;
+        state.layerProgress = pos.progress;
+        el.layerSlider.value = pos.layer;
+        if (document.activeElement !== el.layerInput) {
+          el.layerInput.value = pos.layer;
+        }
+
+        updateAllDisplays();
+
+        if (pos.done) {
+          stopRealtime();
+          showBanner('Realtime tracker reached the end of the print.', 'success');
+        }
+      }
+
+      function startRealtime() {
+        if (state.totalPrintSec <= 0 || !state.suffixSec) {
+          showBanner('Realtime tracking requires layer time data in this G-code file.', 'warn');
+          return;
+        }
+        hideBanner();
+        if (state.currentLayer >= state.maxLayer && state.layerProgress >= 1) {
+          state.layerProgress = 0;
+        }
+        state.realtimeActive = true;
+        state.realtimeStartedMs = Date.now();
+        reanchorRealtime();
+        updateRealtimeUI();
+        if (realtimeTimerId) clearInterval(realtimeTimerId);
+        realtimeTimerId = setInterval(tickRealtime, 1000);
+        updateAllDisplays();
+      }
+
+      function stopRealtime() {
+        if (realtimeTimerId) {
+          clearInterval(realtimeTimerId);
+          realtimeTimerId = null;
+        }
+        state.realtimeActive = false;
+        updateRealtimeUI();
+      }
+
+      function computeMetricsForLayer(layer, progress = state.layerProgress) {
         let totalMm = 0;
         let remMm = 0;
         let totalG = 0;
         let remG = 0;
 
         const perSlot = state.slots.map(s => {
-          // O(1) lookup via precomputed suffix sum
-          const sRemMm = Math.max(0, s.suffixMm[layer] || 0);
+          // O(1) lookup via precomputed suffix sum with smooth sub-layer interpolation
+          const sRemMm = Math.max(0, (s.suffixMm[layer] || 0) - (s.layerMm[layer] || 0) * progress);
           const sTotalG = mmToGrams(s.totalMm, s.diameter, s.density);
           const sRemG = mmToGrams(sRemMm, s.diameter, s.density);
 
@@ -1909,20 +2255,36 @@
       function setLayer(layerNum) {
         const clamped = Math.max(1, Math.min(state.maxLayer, Math.round(layerNum)));
         state.currentLayer = clamped;
+        state.layerProgress = 0;
         el.layerInput.value = clamped;
         el.layerSlider.value = clamped;
+        // Re-sync realtime anchor seamlessly if user nudges or scrubs while live
+        if (state.realtimeActive) {
+          reanchorRealtime();
+        }
         updateAllDisplays();
       }
 
       function updateAllDisplays() {
         if (!state.slots.length) return;
-        const m = computeMetricsForLayer(state.currentLayer);
-        const layerPct = (state.currentLayer / state.maxLayer) * 100;
+        const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+        const layerPct = (state.layerProgress > 0
+          ? ((state.currentLayer - 1 + state.layerProgress) / state.maxLayer)
+          : (state.currentLayer / state.maxLayer)) * 100;
         const filRemPct = m.totalMm > 0 ? (m.remMm / m.totalMm) * 100 : 0;
 
         // Layer controls
         el.layerFraction.textContent = `${state.currentLayer} / ${state.maxLayer}`;
-        el.layerPctBadge.textContent = `${layerPct.toFixed(1)}%`;
+        el.layerPctBadge.textContent = `${Math.min(100, layerPct).toFixed(1)}%`;
+
+        // Realtime sub-layer status bar
+        if (state.realtimeActive) {
+          const subPct = Math.min(100, Math.round(state.layerProgress * 100));
+          const liveWallSec = Math.max(0, (Date.now() - state.realtimeStartedMs) / 1000);
+          el.realtimeSubLayerText.textContent = `L${state.currentLayer} · ${subPct}%`;
+          el.realtimeSubLayerBar.style.width = `${subPct}%`;
+          el.realtimeTrackedText.textContent = `Live ${formatDuration(liveWallSec)}`;
+        }
 
         // Summary cards
         el.metricRemGrams.textContent = m.remG.toFixed(2);
@@ -1935,7 +2297,7 @@
 
         el.metricPctRemaining.textContent = `${filRemPct.toFixed(1)}%`;
         el.barFilRem.style.width = `${filRemPct}%`;
-        el.metricLayerProgText.textContent = `Layer ${layerPct.toFixed(1)}%`;
+        el.metricLayerProgText.textContent = `Layer ${Math.min(100, layerPct).toFixed(1)}%`;
 
         // Per-slot table
         m.perSlot.forEach(ps => {
@@ -1969,91 +2331,73 @@
           return;
         }
 
-        const remSec = Math.max(0, state.suffixSec[state.currentLayer] || 0);
-        const elapsedSec = Math.max(0, state.totalPrintSec - remSec);
-        const curLayerSec = Math.max(0, (state.layerSec && state.layerSec[state.currentLayer]) || 0);
-        const avgLayerSec = state.totalPrintSec / Math.max(1, state.maxLayer);
-        const timePctLeft = (remSec / state.totalPrintSec) * 100;
+        const speed = state.realtimeSpeed || 1.0;
+        const rawRemSec = getRemainingSecAt(state.currentLayer, state.layerProgress);
+        const rawElapsedSec = Math.max(0, state.totalPrintSec - rawRemSec);
+        const displayRemSec = rawRemSec / speed;
+        const displayTotalSec = state.totalPrintSec / speed;
+        const curLayerSec = Math.max(0, ((state.layerSec && state.layerSec[state.currentLayer]) || 0) / speed);
+        const avgLayerSec = displayTotalSec / Math.max(1, state.maxLayer);
+        const timePctLeft = (rawRemSec / state.totalPrintSec) * 100;
 
-        el.metricTimeRem.textContent = formatDuration(remSec);
-        el.metricTimeElapsed.textContent = `Elapsed: ${formatDuration(elapsedSec)}`;
-        el.metricTimeTotal.textContent = `of ${formatDuration(state.totalPrintSec)}`;
-        el.metricTimeSourceBadge.textContent = (state.diagnostics && state.diagnostics.timeShortLabel) || 'Move Speed';
+        el.metricTimeRem.textContent = formatDuration(displayRemSec);
+        el.metricTimeElapsed.textContent = `Elapsed: ${formatDuration(rawElapsedSec / speed)}`;
+        el.metricTimeTotal.textContent = `of ${formatDuration(displayTotalSec)}`;
 
-        const fin = formatFinishTime(remSec);
-        el.metricFinishTime.textContent = fin.timeStr;
-        el.metricFinishDay.textContent = fin.dayLabel;
+        const baseSource = (state.diagnostics && state.diagnostics.timeShortLabel) || 'Move Speed';
+        el.metricTimeSourceBadge.textContent = speed !== 1.0
+          ? `${baseSource} (${Math.round(speed * 100)}%)`
+          : baseSource;
+
+        if (rawRemSec <= 0.5 && state.currentLayer >= state.maxLayer && state.layerProgress >= 1) {
+          el.metricFinishTime.textContent = 'Complete';
+          el.metricFinishDay.textContent = 'DONE';
+        } else {
+          const fin = formatFinishTime(displayRemSec);
+          el.metricFinishTime.textContent = fin.timeStr;
+          el.metricFinishDay.textContent = fin.dayLabel;
+        }
         el.metricTimePctLeft.textContent = `${timePctLeft.toFixed(1)}% left`;
 
         el.metricLayerTime.textContent = formatDuration(curLayerSec);
         el.metricAvgLayerTime.textContent = `Avg: ${formatDuration(avgLayerSec)}/layer`;
-        el.metricCurrentLayerRef.textContent = `Layer ${state.currentLayer}`;
+        el.metricCurrentLayerRef.textContent = state.layerProgress > 0 && state.layerProgress < 1
+          ? `Layer ${state.currentLayer} (${Math.round(state.layerProgress * 100)}%)`
+          : `Layer ${state.currentLayer}`;
       }
 
-      function updateSpoolCheck(requiredGrams) {
-        const measured = parseFloat(el.spoolMeasured.value);
-        const tare = parseFloat(el.spoolTare.value) || 0;
+      function updateSanityCard(computedTotalG) {
+        el.sanityComputed.textContent = `${computedTotalG.toFixed(2)} g`;
+        el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded border tabular-nums';
 
-        if (isNaN(measured) || el.spoolMeasured.value.trim() === '') {
-          el.spoolNetAvail.textContent = '-- g';
-          el.spoolMargin.textContent = '-- g';
-          el.spoolMargin.className = 'text-sm font-bold text-gray-400 mt-0.5';
-          el.spoolStatusBadge.textContent = 'ENTER WEIGHT';
-          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-bg border border-borderSubtle text-gray-400';
-          return;
-        }
-
-        const netAvail = Math.max(0, measured - tare);
-        const margin = netAvail - requiredGrams;
-        el.spoolNetAvail.textContent = `${netAvail.toFixed(1)} g`;
-        el.spoolMargin.textContent = `${margin >= 0 ? '+' : ''}${margin.toFixed(1)} g`;
-
-        if (margin > 15) {
-          el.spoolMargin.className = 'text-sm font-bold text-bambu mt-0.5';
-          el.spoolStatusBadge.textContent = 'PASS';
-          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-bambu/15 border border-bambu/40 text-bambu';
-        } else if (margin >= 0) {
-          el.spoolMargin.className = 'text-sm font-bold text-amberWarn mt-0.5';
-          el.spoolStatusBadge.textContent = 'TIGHT MARGIN';
-          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-amberWarn/15 border border-amberWarn/40 text-amberWarn';
-        } else {
-          el.spoolMargin.className = 'text-sm font-bold text-redDeficit mt-0.5';
-          el.spoolStatusBadge.textContent = 'WILL RUN OUT';
-          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-redDeficit/15 border border-redDeficit/40 text-redDeficit';
-        }
-      }
-
-      function updateSanityCard(compG) {
-        el.sanityComputed.textContent = `${compG.toFixed(2)} g`;
-        if (state.headerTotalG !== null) {
+        if (state.headerTotalG !== null && state.headerTotalG > 0) {
           el.sanityHeader.textContent = `${state.headerTotalG.toFixed(2)} g`;
-          const diffG = compG - state.headerTotalG;
-          const pct = state.headerTotalG > 0 ? (diffG / state.headerTotalG) * 100 : 0;
-          const absPct = Math.abs(pct);
-          el.sanityVarianceBadge.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
+          const diffPct = ((computedTotalG - state.headerTotalG) / state.headerTotalG) * 100;
+          const absPct = Math.abs(diffPct);
+          const sign = diffPct >= 0 ? '+' : '';
+          el.sanityVarianceBadge.textContent = `${sign}${diffPct.toFixed(2)}%`;
 
           if (absPct <= 5) {
-            el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-bambu/15 border border-bambu/40 text-bambu tabular-nums';
-            el.sanityNote.textContent = 'Matches slicer header within ±5% tolerance.';
+            el.sanityVarianceBadge.classList.add('bg-bambu/15', 'border-bambu/40', 'text-bambu');
+            el.sanityNote.textContent = 'Matches slicer header closely.';
           } else if (absPct <= 15) {
-            el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-amberWarn/15 border border-amberWarn/40 text-amberWarn tabular-nums';
-            el.sanityNote.textContent = 'Variance may reflect AMS flush/purge or density override.';
+            el.sanityVarianceBadge.classList.add('bg-amber-500/15', 'border-amber-500/40', 'text-amber-400');
+            el.sanityNote.textContent = 'Minor variance from AMS purge/flush or density override.';
           } else {
-            el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-redDeficit/15 border border-redDeficit/40 text-redDeficit tabular-nums';
-            el.sanityNote.textContent = 'High variance: check AMS purge volume or filament density.';
+            el.sanityVarianceBadge.classList.add('bg-red-500/15', 'border-red-500/40', 'text-red-400');
+            el.sanityNote.textContent = 'Large variance — check filament density or firmware purge waste.';
           }
         } else {
           el.sanityHeader.textContent = 'N/A';
-          el.sanityVarianceBadge.textContent = 'No header';
-          el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-bg border border-borderSubtle text-gray-400 tabular-nums';
-          el.sanityNote.textContent = 'No total filament weight header found.';
+          el.sanityVarianceBadge.textContent = 'NO HEADER';
+          el.sanityVarianceBadge.classList.add('bg-bg', 'border-borderSubtle', 'text-gray-400');
+          el.sanityNote.textContent = 'Slicer header weight comment not present in file.';
         }
       }
 
       function updateDiagnosticsPanel() {
-        if (!state.diagnostics) return;
         const d = state.diagnostics;
-        el.diagSummaryPill.textContent = `${d.markerSource} · ${d.totalLines.toLocaleString()} lines`;
+        if (!d) return;
         el.diagMarkerSource.textContent = d.markerSource;
         el.diagTotalLines.textContent = d.totalLines.toLocaleString();
         el.diagExtrusionMoves.textContent = d.extrusionMoves.toLocaleString();
@@ -2063,38 +2407,45 @@
         el.diagDensities.textContent = d.densities.join(', ');
         el.diagEngine.textContent = state.engine;
         el.diagTimeSource.textContent = d.timeSource || '--';
+        el.diagSummaryPill.textContent = `${d.markerSource} · ${d.totalLines.toLocaleString()} lines`;
       }
 
       function buildSlotTable() {
-        el.slotTableBody.innerHTML = state.slots.map((s, idx) => `
-          <tr class="hover:bg-surfaceHover/60 transition-colors">
-            <td class="py-2.5 px-4 font-semibold text-white">
-              <div class="flex items-center gap-2">
-                <span class="w-3 h-3 rounded-sm border border-white/20 shrink-0" style="background-color: ${s.color}"></span>
-                <span>T${s.id}</span>
-              </div>
+        el.slotTableBody.innerHTML = '';
+        state.slots.forEach((s, idx) => {
+          const tr = document.createElement('tr');
+          tr.className = 'hover:bg-surfaceHover/50 transition-colors';
+
+          const swatchColor = /^#[0-9a-f]{3,8}$/i.test(s.color) ? s.color : '#00AE42';
+          tr.innerHTML = `
+            <td class="py-2.5 px-4 text-white font-semibold">
+              <span class="inline-flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-sm border border-white/20 shrink-0" style="background-color: ${swatchColor}"></span>
+                T${s.id}
+              </span>
             </td>
             <td class="py-2.5 px-4 text-gray-300">${s.type}</td>
             <td class="py-2.5 px-4">
-              <input type="number" step="0.01" min="0.5" max="5" value="${s.diameter}" data-slot-idx="${idx}" data-field="diameter"
-                class="slot-override w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-bambu" />
+              <input data-slot-idx="${idx}" data-field="diameter" type="number" step="0.01" min="0.5" max="5" value="${s.diameter}"
+                class="slot-edit-input w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-white focus:outline-none focus:border-bambu" />
             </td>
             <td class="py-2.5 px-4">
-              <input type="number" step="0.01" min="0.1" max="5" value="${s.density}" data-slot-idx="${idx}" data-field="density"
-                class="slot-override w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-bambu" />
+              <input data-slot-idx="${idx}" data-field="density" type="number" step="0.01" min="0.2" max="5" value="${s.density}"
+                class="slot-edit-input w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-white focus:outline-none focus:border-bambu" />
             </td>
-            <td id="slot-tot-g-${s.id}" class="py-2.5 px-4 text-right text-gray-400">0.00 g</td>
+            <td id="slot-tot-g-${s.id}" class="py-2.5 px-4 text-right text-gray-300">0.00 g</td>
             <td id="slot-rem-m-${s.id}" class="py-2.5 px-4 text-right text-bambu font-semibold">0.00 m</td>
             <td id="slot-rem-g-${s.id}" class="py-2.5 px-4 text-right text-white font-semibold">0.00 g</td>
-          </tr>
-        `).join('');
+          `;
+          el.slotTableBody.appendChild(tr);
+        });
 
-        el.slotTableBody.querySelectorAll('.slot-override').forEach(inp => {
+        el.slotTableBody.querySelectorAll('.slot-edit-input').forEach(inp => {
           inp.addEventListener('input', (e) => {
             const idx = parseInt(e.target.dataset.slotIdx, 10);
             const field = e.target.dataset.field;
             const val = parseFloat(e.target.value);
-            if (!isNaN(val) && val > 0) {
+            if (!isNaN(val) && val > 0 && state.slots[idx]) {
               state.slots[idx][field] = val;
               updateAllDisplays();
             }
@@ -2103,96 +2454,202 @@
       }
 
       // =========================================================================
-      // 7. INTERACTIVE HTML5 CANVAS CHART & SCRUBBING
+      // 7. SPOOL WEIGHT MARGIN & PRESET DROPDOWN MANAGER
       // =========================================================================
-      const chartLayout = {
-        padL: 52,
-        padR: 16,
-        padT: 22,
-        padB: 28,
-        plotW: 1,
-        plotH: 1,
-      };
+      function loadCustomSpools() {
+        try {
+          const raw = localStorage.getItem(STORAGE_CUSTOM_SPOOLS);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              state.customSpools = parsed.filter(
+                sp => sp && typeof sp.name === 'string' && typeof sp.weight === 'number' && sp.weight > 0
+              );
+            }
+          }
+        } catch (_) {
+          state.customSpools = [];
+        }
+      }
 
-      function drawRoundedRect(ctx, x, y, w, h, r) {
-        const radius = Math.min(r, w / 2, h / 2);
+      function saveCustomSpools() {
+        try {
+          localStorage.setItem(STORAGE_CUSTOM_SPOOLS, JSON.stringify(state.customSpools));
+        } catch (_) {}
+      }
+
+      function getAllSpoolPresets() {
+        return [...BUILTIN_SPOOLS, ...state.customSpools];
+      }
+
+      function renderSpoolDropdown(selectedId = null) {
+        const prev = selectedId || el.spoolPresetSelect.value || 'bambu_reusable_bare';
+        el.spoolPresetSelect.innerHTML = '';
+
+        const grpBuiltin = document.createElement('optgroup');
+        grpBuiltin.label = 'Standard & Weighed Spools';
+        BUILTIN_SPOOLS.forEach(sp => {
+          const opt = document.createElement('option');
+          opt.value = sp.id;
+          opt.textContent = `${sp.name} — ${sp.weight}g`;
+          grpBuiltin.appendChild(opt);
+        });
+        el.spoolPresetSelect.appendChild(grpBuiltin);
+
+        if (state.customSpools.length > 0) {
+          const grpCustom = document.createElement('optgroup');
+          grpCustom.label = 'Saved Custom Spools';
+          state.customSpools.forEach(sp => {
+            const opt = document.createElement('option');
+            opt.value = sp.id;
+            opt.textContent = `${sp.name} — ${sp.weight}g`;
+            grpCustom.appendChild(opt);
+          });
+          el.spoolPresetSelect.appendChild(grpCustom);
+        }
+
+        const optCustom = document.createElement('option');
+        optCustom.value = 'custom';
+        optCustom.textContent = 'Custom Tare Weight...';
+        el.spoolPresetSelect.appendChild(optCustom);
+
+        const all = getAllSpoolPresets();
+        const found = all.find(sp => sp.id === prev);
+        el.spoolPresetSelect.value = found ? found.id : (prev === 'custom' ? 'custom' : 'bambu_reusable_bare');
+        updateDeleteSpoolVisibility();
+      }
+
+      function updateDeleteSpoolVisibility() {
+        const val = el.spoolPresetSelect.value;
+        const isUserCustom = state.customSpools.some(sp => sp.id === val);
+        if (isUserCustom) {
+          el.btnDeleteSpool.classList.remove('hidden');
+        } else {
+          el.btnDeleteSpool.classList.add('hidden');
+        }
+      }
+
+      function updateSpoolCheck(remainingGrams) {
+        const gross = parseFloat(el.spoolMeasured.value);
+        const tare = parseFloat(el.spoolTare.value) || 0;
+
+        el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider border';
+
+        if (isNaN(gross) || el.spoolMeasured.value.trim() === '') {
+          el.spoolNetAvail.textContent = '-- g';
+          el.spoolMargin.textContent = '-- g';
+          el.spoolMargin.className = 'text-sm font-bold text-gray-400 mt-0.5';
+          el.spoolStatusBadge.textContent = 'ENTER WEIGHT';
+          el.spoolStatusBadge.classList.add('bg-bg', 'border-borderSubtle', 'text-gray-400');
+          return;
+        }
+
+        const net = Math.max(0, gross - tare);
+        const margin = net - remainingGrams;
+        const sign = margin >= 0 ? '+' : '';
+
+        el.spoolNetAvail.textContent = `${net.toFixed(1)} g`;
+        el.spoolMargin.textContent = `${sign}${margin.toFixed(1)} g`;
+
+        if (margin < 0) {
+          el.spoolMargin.className = 'text-sm font-bold text-red-400 mt-0.5';
+          el.spoolStatusBadge.textContent = 'SHORTAGE';
+          el.spoolStatusBadge.classList.add('bg-red-500/15', 'border-red-500/40', 'text-red-400');
+        } else if (margin < 15) {
+          el.spoolMargin.className = 'text-sm font-bold text-amber-400 mt-0.5';
+          el.spoolStatusBadge.textContent = 'TIGHT MARGIN';
+          el.spoolStatusBadge.classList.add('bg-amber-500/15', 'border-amber-500/40', 'text-amber-400');
+        } else {
+          el.spoolMargin.className = 'text-sm font-bold text-bambu mt-0.5';
+          el.spoolStatusBadge.textContent = 'SUFFICIENT';
+          el.spoolStatusBadge.classList.add('bg-bambu/15', 'border-bambu/40', 'text-bambu');
+        }
+      }
+
+      // =========================================================================
+      // 8. INTERACTIVE HTML5 CANVAS CHART
+      // =========================================================================
+      function fillRoundedRect(ctx, x, y, w, h, r) {
+        const rad = Math.min(r, w / 2, h / 2);
         ctx.beginPath();
-        ctx.moveTo(x + radius, y);
-        ctx.arcTo(x + w, y, x + w, y + h, radius);
-        ctx.arcTo(x + w, y + h, x, y + h, radius);
-        ctx.arcTo(x, y + h, x, y, radius);
-        ctx.arcTo(x, y, x + w, y, radius);
+        ctx.moveTo(x + rad, y);
+        ctx.arcTo(x + w, y, x + w, y + h, rad);
+        ctx.arcTo(x + w, y + h, x, y + h, rad);
+        ctx.arcTo(x, y + h, x, y, rad);
+        ctx.arcTo(x, y, x + w, y, rad);
         ctx.closePath();
       }
 
       function drawChart() {
+        const canvas = el.chartCanvas;
         const container = el.chartContainer;
-        const canvas = el.profileCanvas;
-        if (!container || !canvas || !state.slots.length) return;
+        if (!canvas || !container || !state.slots.length) return;
 
-        const w = container.clientWidth;
-        const h = container.clientHeight;
-        if (w <= 0 || h <= 0) return;
+        const cssW = container.clientWidth;
+        const cssH = container.clientHeight || 260;
+        if (cssW <= 0 || cssH <= 0) return;
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.round(w * dpr);
-        canvas.height = Math.round(h * dpr);
+        const targetW = Math.floor(cssW * dpr);
+        const targetH = Math.floor(cssH * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
 
         const ctx = canvas.getContext('2d');
-        if (!ctx) return;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, w, h);
+        ctx.clearRect(0, 0, cssW, cssH);
 
-        const maxL = Math.max(1, state.maxLayer);
+        const maxL = state.maxLayer;
+        const padL = 50;
+        const padR = 16;
+        const padT = 26;
+        const padB = 26;
+        const plotW = Math.max(10, cssW - padL - padR);
+        const plotH = Math.max(10, cssH - padT - padB);
+        state.chartPlotBounds = { padL, padR, padT, padB, plotW, plotH };
+
+        // Compute per-layer grams & remaining grams arrays across 1..maxL
         const perLayerGrams = new Float64Array(maxL + 1);
         const remainingGrams = new Float64Array(maxL + 1);
+        let maxPerLayer = 0;
+        let maxRem = 0;
 
-        // Compute 1-indexed per-layer and remaining grams across all slots
         for (let sIdx = 0; sIdx < state.slots.length; sIdx++) {
           const s = state.slots[sIdx];
-          const factor = (Math.PI * Math.pow(s.diameter / 2, 2) / 1000) * s.density;
+          const factor = (Math.PI * (s.diameter / 2) * (s.diameter / 2) / 1000.0) * s.density;
           for (let l = 1; l <= maxL; l++) {
-            const g = Math.max(0, (s.layerMm[l] || 0) * factor);
-            perLayerGrams[l] += g;
+            perLayerGrams[l] += (s.layerMm[l] || 0) * factor;
+            remainingGrams[l] += (s.suffixMm[l] || 0) * factor;
           }
         }
-
-        let runningRem = 0;
-        let maxLayerG = 0.001;
-        for (let l = maxL; l >= 1; l--) {
-          const g = perLayerGrams[l];
-          if (g > maxLayerG) maxLayerG = g;
-          runningRem += g;
-          remainingGrams[l] = runningRem;
+        for (let l = 1; l <= maxL; l++) {
+          if (perLayerGrams[l] > maxPerLayer) maxPerLayer = perLayerGrams[l];
+          if (remainingGrams[l] > maxRem) maxRem = remainingGrams[l];
         }
-        const maxRem = Math.max(remainingGrams[1] || 0, 0.001);
+        const yMaxRem = maxRem > 0 ? maxRem * 1.06 : 1;
+        const yMaxLayer = maxPerLayer > 0 ? maxPerLayer : 1;
 
-        const padL = chartLayout.padL;
-        const padR = chartLayout.padR;
-        const padT = chartLayout.padT;
-        const padB = chartLayout.padB;
-        const plotW = Math.max(1, w - padL - padR);
-        const plotH = Math.max(1, h - padT - padB);
-        chartLayout.plotW = plotW;
-        chartLayout.plotH = plotH;
-
-        const xForLayer = (l) => {
+        function xForLayer(layerVal) {
           if (maxL <= 1) return padL + plotW / 2;
-          return padL + ((l - 1) / (maxL - 1)) * plotW;
-        };
-        const yForRem = (g) => padT + plotH - (g / maxRem) * plotH;
+          return padL + ((layerVal - 1) / (maxL - 1)) * plotW;
+        }
+        function yForRem(grams) {
+          return padT + plotH - (Math.max(0, grams) / yMaxRem) * plotH;
+        }
 
-        // (a) Subtle horizontal gridlines + left Y-axis gram labels
-        const yTicks = 4;
-        ctx.font = '10px "JetBrains Mono", monospace';
+        // (a) Subtle horizontal gridlines + Y-axis labels
+        const ySteps = 4;
+        ctx.font = '500 10px "JetBrains Mono", monospace';
         ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
-        for (let i = 0; i <= yTicks; i++) {
-          const frac = i / yTicks;
-          const y = padT + plotH - frac * plotH;
-          const val = frac * maxRem;
+        for (let i = 0; i <= ySteps; i++) {
+          const frac = i / ySteps;
+          const y = padT + plotH * (1 - frac);
+          const gVal = yMaxRem * frac;
 
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+          ctx.strokeStyle = 'rgba(38, 43, 54, 0.85)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(padL, Math.round(y) + 0.5);
@@ -2200,98 +2657,108 @@
           ctx.stroke();
 
           ctx.fillStyle = '#6b7280';
-          const label = maxRem >= 100 ? `${Math.round(val)}g` : `${val.toFixed(1)}g`;
-          ctx.fillText(label, padL - 8, y);
+          const lbl = gVal >= 100 ? `${Math.round(gVal)}g` : `${gVal.toFixed(1)}g`;
+          ctx.fillText(lbl, padL - 8, y);
         }
 
-        // (b) X-axis layer tick labels
+        // (b) X-axis layer labels
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillStyle = '#6b7280';
-        const xTickCount = Math.min(maxL, Math.max(2, Math.floor(plotW / 110)));
-        const drawnTicks = new Set();
-        for (let i = 0; i < xTickCount; i++) {
-          const l = xTickCount === 1
-            ? 1
-            : Math.round(1 + (i / (xTickCount - 1)) * (maxL - 1));
-          if (drawnTicks.has(l)) continue;
-          drawnTicks.add(l);
-          const x = xForLayer(l);
-          ctx.fillText(`L${l}`, x, padT + plotH + 8);
+        if (maxL <= 1) {
+          ctx.fillText('L1', xForLayer(1), padT + plotH + 8);
+        } else {
+          const xTicks = Math.min(6, maxL);
+          for (let i = 0; i < xTicks; i++) {
+            const l = Math.round(1 + (i / (xTicks - 1)) * (maxL - 1));
+            ctx.fillText(`L${l}`, xForLayer(l), padT + plotH + 8);
+          }
         }
 
-        // (c) Semi-transparent emerald bars for Per-Layer (g), scaled up to 55% of plot height
-        const maxBarH = plotH * 0.55;
-        ctx.fillStyle = 'rgba(0, 174, 66, 0.28)';
-        if (maxL > plotW) {
-          // Bucket/downsample into pixel columns using max value per bucket
-          const cols = Math.floor(plotW);
-          for (let c = 0; c < cols; c++) {
-            const lStart = Math.max(1, Math.floor(1 + (c / cols) * maxL));
-            const lEnd = Math.min(maxL, Math.floor(1 + ((c + 1) / cols) * maxL));
-            let bucketMax = 0;
-            for (let l = lStart; l <= lEnd; l++) {
-              if (perLayerGrams[l] > bucketMax) bucketMax = perLayerGrams[l];
-            }
-            const bh = (bucketMax / maxLayerG) * maxBarH;
-            if (bh > 0.5) {
-              ctx.fillRect(padL + c, padT + plotH - bh, 1, bh);
-            }
+        // (c) Per-layer filament bars (downsampled by pixel column for large layer counts)
+        const maxBarH = plotH * 0.45;
+        ctx.fillStyle = 'rgba(0, 174, 66, 0.22)';
+        if (maxL <= plotW) {
+          const barW = Math.max(1.5, Math.min(8, (plotW / Math.max(1, maxL)) * 0.72));
+          for (let l = 1; l <= maxL; l++) {
+            const h = (perLayerGrams[l] / yMaxLayer) * maxBarH;
+            if (h <= 0.3) continue;
+            const x = xForLayer(l) - barW / 2;
+            ctx.fillRect(x, padT + plotH - h, barW, h);
           }
         } else {
-          const barW = Math.max(1.5, Math.min(12, (plotW / maxL) * 0.72));
-          for (let l = 1; l <= maxL; l++) {
-            const bh = (perLayerGrams[l] / maxLayerG) * maxBarH;
-            if (bh > 0.5) {
-              const x = xForLayer(l) - barW / 2;
-              ctx.fillRect(x, padT + plotH - bh, barW, bh);
+          const cols = Math.floor(plotW);
+          for (let c = 0; c < cols; c++) {
+            const lStart = Math.max(1, Math.floor(1 + (c / cols) * (maxL - 1)));
+            const lEnd = Math.min(maxL, Math.max(lStart, Math.floor(1 + ((c + 1) / cols) * (maxL - 1))));
+            let peak = 0;
+            for (let l = lStart; l <= lEnd; l++) {
+              if (perLayerGrams[l] > peak) peak = perLayerGrams[l];
             }
+            const h = (peak / yMaxLayer) * maxBarH;
+            if (h <= 0.3) continue;
+            ctx.fillRect(padL + c, padT + plotH - h, 1, h);
           }
         }
 
-        // (d) Smooth emerald-green line + subtle vertical gradient fill for Remaining (g)
-        const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-        grad.addColorStop(0, 'rgba(0, 174, 66, 0.24)');
-        grad.addColorStop(1, 'rgba(0, 174, 66, 0.01)');
-
-        ctx.beginPath();
-        ctx.moveTo(xForLayer(1), yForRem(remainingGrams[1]));
-        const step = maxL > plotW * 2 ? Math.ceil(maxL / (plotW * 2)) : 1;
-        for (let l = 1 + step; l <= maxL; l += step) {
-          ctx.lineTo(xForLayer(l), yForRem(remainingGrams[l]));
-        }
-        if ((maxL - 1) % step !== 0) {
-          ctx.lineTo(xForLayer(maxL), yForRem(remainingGrams[maxL]));
+        // (d) Remaining filament area gradient + stroke line
+        const sampleCount = Math.min(maxL, Math.max(2, Math.floor(plotW)));
+        const pts = [];
+        if (maxL === 1) {
+          pts.push({ x: xForLayer(1), y: yForRem(remainingGrams[1]) });
+        } else {
+          for (let i = 0; i < sampleCount; i++) {
+            const l = Math.round(1 + (i / (sampleCount - 1)) * (maxL - 1));
+            pts.push({ x: xForLayer(l), y: yForRem(remainingGrams[l]) });
+          }
         }
 
-        // Stroke the remaining line
-        ctx.strokeStyle = '#00AE42';
-        ctx.lineWidth = 2;
-        ctx.lineJoin = 'round';
-        ctx.stroke();
+        if (pts.length >= 2) {
+          const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+          grad.addColorStop(0, 'rgba(0, 174, 66, 0.24)');
+          grad.addColorStop(1, 'rgba(0, 174, 66, 0.01)');
 
-        // Fill gradient underneath
-        ctx.lineTo(xForLayer(maxL), padT + plotH);
-        ctx.lineTo(xForLayer(1), padT + plotH);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, padT + plotH);
+          for (let i = 0; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.strokeStyle = '#00AE42';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
 
         // (e) Vertical dashed indicator line, highlighted dot, and clamped pill badge at currentLayer
         const curL = Math.max(1, Math.min(maxL, state.currentLayer));
-        const curX = xForLayer(curL);
-        const curRem = remainingGrams[curL] || 0;
+        const curProg = state.layerProgress || 0;
+        const curPos = Math.min(maxL, curL + curProg);
+        const curX = xForLayer(curPos);
+        const curRem = Math.max(0, (remainingGrams[curL] || 0) - (perLayerGrams[curL] || 0) * curProg);
         const curY = yForRem(curRem);
 
         ctx.save();
         ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = 'rgba(229, 231, 235, 0.45)';
+        ctx.strokeStyle = state.realtimeActive ? 'rgba(0, 174, 66, 0.7)' : 'rgba(229, 231, 235, 0.45)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(curX, padT);
         ctx.lineTo(curX, padT + plotH);
         ctx.stroke();
         ctx.restore();
+
+        // Subtle outer glow when realtime tracking is active
+        if (state.realtimeActive) {
+          ctx.beginPath();
+          ctx.arc(curX, curY, 9, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(0, 174, 66, 0.25)';
+          ctx.fill();
+        }
 
         // Highlighted dot
         ctx.beginPath();
@@ -2303,237 +2770,62 @@
         ctx.stroke();
 
         // Clamped dark pill badge
-        const curRemSec = (state.suffixSec && state.totalPrintSec > 0) ? (state.suffixSec[curL] || 0) : null;
+        const curRemSec = (state.suffixSec && state.totalPrintSec > 0)
+          ? (getRemainingSecAt(curL, curProg) / (state.realtimeSpeed || 1.0))
+          : null;
         const badgeText = curRemSec !== null
           ? `L${curL}: ${curRem.toFixed(1)}g · ${formatDuration(curRemSec)}`
           : `L${curL}: ${curRem.toFixed(1)}g`;
+
         ctx.font = '600 10px "JetBrains Mono", monospace';
         const textW = ctx.measureText(badgeText).width;
         const pillW = textW + 14;
         const pillH = 20;
-        let pillX = curX - pillW / 2;
-        pillX = Math.max(padL, Math.min(padL + plotW - pillW, pillX));
+        const pillX = Math.max(padL + 2, Math.min(padL + plotW - pillW - 2, curX - pillW / 2));
         let pillY = curY - pillH - 10;
-        if (pillY < 4) pillY = curY + 10;
+        if (pillY < 4) pillY = Math.min(padT + plotH - pillH - 4, curY + 12);
 
-        drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 6);
-        ctx.fillStyle = '#161920';
+        fillRoundedRect(ctx, pillX, pillY, pillW, pillH, 5);
+        ctx.fillStyle = 'rgba(15, 17, 21, 0.92)';
         ctx.fill();
-        ctx.lineWidth = 1;
         ctx.strokeStyle = '#00AE42';
+        ctx.lineWidth = 1;
         ctx.stroke();
 
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = '#e5e7eb';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(badgeText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
       }
 
-      // Chart scrubbing via mouse & touch
-      let isScrubbingChart = false;
       function scrubChartFromClientX(clientX) {
         if (!state.slots.length || state.maxLayer <= 1) return;
-        const rect = el.profileCanvas.getBoundingClientRect();
-        const x = clientX - rect.left;
-        const ratio = Math.max(0, Math.min(1, (x - chartLayout.padL) / chartLayout.plotW));
-        const targetLayer = Math.round(1 + ratio * (state.maxLayer - 1));
-        if (targetLayer !== state.currentLayer) {
-          setLayer(targetLayer);
-        }
-      }
-
-      el.profileCanvas.addEventListener('mousedown', (e) => {
-        isScrubbingChart = true;
-        scrubChartFromClientX(e.clientX);
-      });
-      window.addEventListener('mousemove', (e) => {
-        if (isScrubbingChart) scrubChartFromClientX(e.clientX);
-      });
-      window.addEventListener('mouseup', () => {
-        isScrubbingChart = false;
-      });
-      el.profileCanvas.addEventListener('touchstart', (e) => {
-        if (e.touches && e.touches.length) {
-          isScrubbingChart = true;
-          scrubChartFromClientX(e.touches[0].clientX);
-        }
-      }, { passive: true });
-      el.profileCanvas.addEventListener('touchmove', (e) => {
-        if (isScrubbingChart && e.touches && e.touches.length) {
-          scrubChartFromClientX(e.touches[0].clientX);
-        }
-      }, { passive: true });
-      el.profileCanvas.addEventListener('touchend', () => {
-        isScrubbingChart = false;
-      });
-
-      // Redraw automatically whenever the chart container resizes (including dashboard unhide)
-      if (typeof ResizeObserver !== 'undefined') {
-        const chartResizeObserver = new ResizeObserver(() => {
-          drawChart();
-        });
-        chartResizeObserver.observe(el.chartContainer);
-      } else {
-        window.addEventListener('resize', () => drawChart());
+        const rect = el.chartCanvas.getBoundingClientRect();
+        const { padL, plotW } = state.chartPlotBounds;
+        const relX = Math.max(0, Math.min(plotW, clientX - rect.left - padL));
+        const frac = plotW > 0 ? relX / plotW : 0;
+        const targetLayer = Math.round(1 + frac * (state.maxLayer - 1));
+        setLayer(targetLayer);
       }
 
       // =========================================================================
-      // 8. SYNTHETIC SAMPLE PRINT GENERATOR (Real Bambu Block Order)
+      // 9. EVENT LISTENERS & INITIALIZATION
       // =========================================================================
-      async function loadSamplePrint() {
-        hideBanner();
-        state.fileName = 'sample_bambu_dual_material.gcode';
-        state.zipInstance = null;
-        state.activePlate = '';
-        el.plateSelectorWrap.classList.add('hidden');
-        setProgress(10, 'Generating sample Bambu G-code...', state.fileName);
-
-        const totalLayers = 250;
-        const execLines = [
-          '; EXECUTABLE_BLOCK_START',
-          'M83 ; relative extrusion',
-          'G90 ; absolute positioning',
-          'M620 S0A',
-          'T0',
-          '; Pre-layer-1 prime line (stored in layer 0)',
-          'G1 Z0.20 X20 Y10 E18.500 F3600',
-        ];
-
-        let s0TotalMm = 18.5;
-        let s1TotalMm = 0;
-
-        // Precompute synthetic per-layer durations so M73 R and header total time align
-        const synthLayerSec = new Float64Array(totalLayers + 1);
-        let synthTotalSec = 0;
-        for (let l = 1; l <= totalLayers; l++) {
-          let baseExtrusion;
-          if (l <= 25) baseExtrusion = 460 - l * 1.5;
-          else if (l <= 190) {
-            baseExtrusion = 290 + Math.sin(l * 0.08) * 28;
-            if (l === 75 || l === 76 || l === 140 || l === 141) baseExtrusion += 190;
-          } else {
-            baseExtrusion = Math.max(55, 270 - (l - 190) * 3.4);
-          }
-          // Realistic print speed + toolchange overhead on dual-material layers
-          const hasDual = (l >= 35 && l <= 215);
-          synthLayerSec[l] = (baseExtrusion * 0.145) + (hasDual ? 14 : 0);
-          synthTotalSec += synthLayerSec[l];
-        }
-
-        let remainingSecAcc = synthTotalSec;
-
-        for (let l = 1; l <= totalLayers; l++) {
-          const pctDone = Math.floor(((l - 1) / totalLayers) * 100);
-          const remMin = Math.max(0, Math.round(remainingSecAcc / 60));
-          execLines.push(`; CHANGE_LAYER`);
-          execLines.push(`; Z_HEIGHT: ${(l * 0.2).toFixed(2)}`);
-          execLines.push(`; layer num/total_layer_count: ${l}/${totalLayers}`);
-          execLines.push(`M73 L${l}`);
-          execLines.push(`M73 P${pctDone} R${remMin}`);
-          // Thick base (1..25), steady mid-body with bridge/feature spikes, tapered top (190..250)
-          let baseExtrusion;
-          if (l <= 25) {
-            baseExtrusion = 460 - l * 1.5;
-          } else if (l <= 190) {
-            baseExtrusion = 290 + Math.sin(l * 0.08) * 28;
-            if (l === 75 || l === 76 || l === 140 || l === 141) baseExtrusion += 190; // Bridge/feature spikes
-          } else {
-            baseExtrusion = Math.max(55, 270 - (l - 190) * 3.4);
-          }
-
-          const s0Mm = Math.max(40, +(baseExtrusion * 0.78).toFixed(3));
-          const halfS0 = +(s0Mm * 0.5).toFixed(3);
-          const remHalfS0 = +(s0Mm - halfS0).toFixed(3);
-          s0TotalMm += halfS0 + remHalfS0;
-
-          // Realistic path distance scaled with baseExtrusion at 150 mm/s (F9000)
-          const pathLen = +(baseExtrusion * 11.5).toFixed(1);
-          execLines.push(`M620 S0A`);
-          execLines.push(`T0`);
-          execLines.push(`G0 X20 Y20 Z${(l * 0.2).toFixed(2)} F18000`);
-          execLines.push(`G1 X${(20 + pathLen * 0.5).toFixed(1)} Y20 E${halfS0.toFixed(3)} F9000`);
-          execLines.push(`G1 X20 Y20 E${remHalfS0.toFixed(3)} F9000`);
-
-          if (l >= 35 && l <= 215) {
-            const s1Mm = Math.max(15, +(baseExtrusion * 0.22).toFixed(3));
-            s1TotalMm += s1Mm;
-            execLines.push(`M620 S1A`);
-            execLines.push(`T1`);
-            execLines.push(`G1 X${(20 + s1Mm * 14).toFixed(1)} Y40 E${s1Mm.toFixed(3)} F6000`);
-          }
-          remainingSecAcc = Math.max(0, remainingSecAcc - synthLayerSec[l]);
-        }
-        execLines.push('; EXECUTABLE_BLOCK_END');
-
-        const totalLenMm = s0TotalMm + s1TotalMm;
-        const totalWeightG = mmToGrams(s0TotalMm, 1.75, 1.13) + mmToGrams(s1TotalMm, 1.75, 1.24);
-        const estH = Math.floor(synthTotalSec / 3600);
-        const estM = Math.floor((synthTotalSec % 3600) / 60);
-        const estS = Math.round(synthTotalSec % 60);
-
-        // Real Bambu Studio order: HEADER_BLOCK -> CONFIG_BLOCK -> EXECUTABLE_BLOCK
-        const lines = [
-          '; HEADER_BLOCK_START',
-          '; BambuStudio 01.10.01.50',
-          `; total layer number: ${totalLayers}`,
-          `; total filament length [mm] : ${totalLenMm.toFixed(2)}`,
-          `; total filament weight [g] : ${totalWeightG.toFixed(2)}`,
-          `; total estimated time: ${estH}h ${estM}m ${estS}s`,
-          '; HEADER_BLOCK_END',
-          '; CONFIG_BLOCK_START',
-          '; filament_type = ASA;PLA',
-          '; filament_colour = #2B2D2F;#00AE42',
-          '; filament_diameter = 1.75,1.75',
-          '; filament_density = 1.13,1.24',
-          '; CONFIG_BLOCK_END',
-          ...execLines,
-        ];
-
-        const buffer = new TextEncoder().encode(lines.join('\r\n')).buffer;
-        state.fileSize = buffer.byteLength;
-
-        const parsed = await parseBuffer(buffer);
-        applyParsedData(parsed, 62);
-        el.spoolMeasured.value = '410';
-        updateAllDisplays();
-      }
-
-      // =========================================================================
-      // 9. EVENT LISTENERS
-      // =========================================================================
+      // Dropzone click & file input
       el.dropzoneSection.addEventListener('click', () => el.fileInput.click());
       el.fileInput.addEventListener('change', (e) => {
-        if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
+        const f = e.target.files && e.target.files[0];
+        if (f) handleFile(f);
         e.target.value = '';
       });
 
-      ['dragenter', 'dragover'].forEach(evt => {
-        el.dropzoneSection.addEventListener(evt, (e) => {
-          e.preventDefault();
-          el.dropzoneSection.classList.add('border-bambu', 'bg-bambu/5');
-        });
-      });
-      ['dragleave', 'drop'].forEach(evt => {
-        el.dropzoneSection.addEventListener(evt, (e) => {
-          e.preventDefault();
-          el.dropzoneSection.classList.remove('border-bambu', 'bg-bambu/5');
-        });
-      });
-      el.dropzoneSection.addEventListener('drop', (e) => {
-        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-          handleFile(e.dataTransfer.files[0]);
-        }
-      });
-
-      // Global window drag-and-drop overlay (works even after a file is loaded)
-      let globalDragCounter = 0;
+      // Global drag-and-drop across entire window
+      let dragDepth = 0;
       window.addEventListener('dragenter', (e) => {
         if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
           e.preventDefault();
-          globalDragCounter++;
-          if (!el.dashboard.classList.contains('hidden')) {
-            el.globalDragOverlay.classList.remove('hidden');
-          }
+          dragDepth++;
+          el.globalDragOverlay.classList.remove('hidden');
         }
       });
       window.addEventListener('dragover', (e) => {
@@ -2542,118 +2834,197 @@
         }
       });
       window.addEventListener('dragleave', () => {
-        globalDragCounter = Math.max(0, globalDragCounter - 1);
-        if (globalDragCounter === 0) {
-          el.globalDragOverlay.classList.add('hidden');
-        }
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) el.globalDragOverlay.classList.add('hidden');
       });
       window.addEventListener('drop', (e) => {
         e.preventDefault();
-        globalDragCounter = 0;
+        dragDepth = 0;
         el.globalDragOverlay.classList.add('hidden');
-        if (e.target.closest('#dropzoneSection')) return;
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-          handleFile(e.dataTransfer.files[0]);
-        }
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) handleFile(f);
       });
 
+      // Header & Banner actions
       el.btnSample.addEventListener('click', loadSamplePrint);
       el.btnNewFile.addEventListener('click', () => {
+        stopRealtime();
         el.dashboard.classList.add('hidden');
         el.dropzoneSection.classList.remove('hidden');
         el.btnNewFile.classList.add('hidden');
+        el.plateSelectorWrap.classList.add('hidden');
+        el.plateSelectorWrap.classList.remove('flex');
         resetDropzoneUI();
       });
       el.plateSelect.addEventListener('change', (e) => loadPlateFromZip(e.target.value));
       el.statusBannerClose.addEventListener('click', hideBanner);
 
+      // Layer slider, input, nudge buttons
       el.layerSlider.addEventListener('input', (e) => setLayer(parseInt(e.target.value, 10)));
       el.layerInput.addEventListener('change', (e) => setLayer(parseInt(e.target.value, 10) || 1));
 
       document.querySelectorAll('.nudge-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-          setLayer(state.currentLayer + parseInt(btn.dataset.nudge, 10));
+          const delta = parseInt(btn.dataset.nudge, 10) || 0;
+          setLayer(state.currentLayer + delta);
         });
       });
 
-      el.spoolMeasured.addEventListener('input', () => updateAllDisplays());
-      el.spoolTare.addEventListener('input', () => {
-        const val = parseFloat(el.spoolTare.value);
-        const currentSelected = getAllSpoolPresets().find(s => s.id === el.spoolPresetSelect.value);
-        if (!currentSelected || currentSelected.tare !== val) {
-          el.spoolPresetSelect.value = 'custom';
-          updateDeleteSpoolButton();
+      // Realtime tracking controls
+      el.btnRealtime.addEventListener('click', () => {
+        if (state.realtimeActive) {
+          stopRealtime();
+        } else {
+          startRealtime();
+        }
+      });
+
+      el.realtimeSpeedSelect.addEventListener('change', (e) => {
+        const nextSpeed = parseFloat(e.target.value) || 1.0;
+        if (state.realtimeActive) {
+          // Commit elapsed progress at the previous speed before switching speeds
+          tickRealtime();
+          state.realtimeSpeed = nextSpeed;
+          reanchorRealtime();
+        } else {
+          state.realtimeSpeed = nextSpeed;
         }
         updateAllDisplays();
       });
 
+      // Immediately catch up if the browser tab was backgrounded/throttled
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.realtimeActive) {
+          tickRealtime();
+        }
+      });
+
+      // Chart pointer scrubbing (mouse + touch)
+      let isScrubbingChart = false;
+      el.chartCanvas.addEventListener('pointerdown', (e) => {
+        isScrubbingChart = true;
+        try { el.chartCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+        scrubChartFromClientX(e.clientX);
+      });
+      el.chartCanvas.addEventListener('pointermove', (e) => {
+        if (isScrubbingChart) scrubChartFromClientX(e.clientX);
+      });
+      el.chartCanvas.addEventListener('pointerup', (e) => {
+        isScrubbingChart = false;
+        try { el.chartCanvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      });
+      el.chartCanvas.addEventListener('pointercancel', () => {
+        isScrubbingChart = false;
+      });
+
+      // Resize observer for crisp chart redraws
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => drawChart());
+        ro.observe(el.chartContainer);
+      }
+      window.addEventListener('resize', () => drawChart());
+
+      // Spool weight margin & custom spool manager
+      el.spoolMeasured.addEventListener('input', () => {
+        if (!state.slots.length) return;
+        const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+        updateSpoolCheck(m.remG);
+      });
+
       el.spoolPresetSelect.addEventListener('change', () => {
-        const selectedVal = el.spoolPresetSelect.value;
-        updateDeleteSpoolButton();
-        if (selectedVal === 'custom') {
+        const val = el.spoolPresetSelect.value;
+        updateDeleteSpoolVisibility();
+        const found = getAllSpoolPresets().find(sp => sp.id === val);
+        if (found) {
+          el.spoolTare.value = found.weight;
+        } else if (val === 'custom') {
           el.spoolTare.focus();
           el.spoolTare.select();
-        } else {
-          const match = getAllSpoolPresets().find(s => s.id === selectedVal);
-          if (match) {
-            el.spoolTare.value = match.tare;
-            updateAllDisplays();
-          }
+        }
+        if (state.slots.length) {
+          const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+          updateSpoolCheck(m.remG);
+        }
+      });
+
+      el.spoolTare.addEventListener('input', () => {
+        const tareVal = parseFloat(el.spoolTare.value);
+        const match = getAllSpoolPresets().find(sp => sp.weight === tareVal);
+        el.spoolPresetSelect.value = match ? match.id : 'custom';
+        updateDeleteSpoolVisibility();
+        if (state.slots.length) {
+          const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+          updateSpoolCheck(m.remG);
         }
       });
 
       el.btnAddSpoolToggle.addEventListener('click', () => {
-        const isHidden = el.addSpoolForm.classList.toggle('hidden');
-        if (!isHidden) {
-          el.newSpoolName.value = '';
-          el.newSpoolWeight.value = '';
+        el.addSpoolForm.classList.toggle('hidden');
+        if (!el.addSpoolForm.classList.contains('hidden')) {
           el.newSpoolName.focus();
         }
       });
 
       el.btnCancelNewSpool.addEventListener('click', () => {
         el.addSpoolForm.classList.add('hidden');
+        el.newSpoolName.value = '';
+        el.newSpoolWeight.value = '';
       });
 
       el.btnSaveNewSpool.addEventListener('click', () => {
         const name = el.newSpoolName.value.trim();
-        const tare = parseFloat(el.newSpoolWeight.value);
-        if (!name || isNaN(tare) || tare < 0) {
-          showBanner('Enter both a spool name and a valid tare weight in grams.', 'warn');
+        const weight = parseFloat(el.newSpoolWeight.value);
+        if (!name || isNaN(weight) || weight <= 0) {
+          showBanner('Enter both a spool name and a valid positive weight in grams.', 'warn');
           return;
         }
-        hideBanner();
-        const newId = 'custom_' + Date.now();
-        customSpools.push({ id: newId, name, tare: Math.round(tare * 10) / 10 });
-        saveCustomSpools(customSpools);
+        const id = 'custom_' + Date.now();
+        state.customSpools.push({ id, name, weight: Math.round(weight) });
+        saveCustomSpools();
+        renderSpoolDropdown(id);
+        el.spoolTare.value = Math.round(weight);
         el.addSpoolForm.classList.add('hidden');
-        renderSpoolDropdown(newId);
-        updateAllDisplays();
+        el.newSpoolName.value = '';
+        el.newSpoolWeight.value = '';
+        hideBanner();
+        if (state.slots.length) {
+          const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+          updateSpoolCheck(m.remG);
+        }
       });
 
       el.btnDeleteSpool.addEventListener('click', () => {
-        const val = el.spoolPresetSelect.value;
-        customSpools = customSpools.filter(s => s.id !== val);
-        saveCustomSpools(customSpools);
-        renderSpoolDropdown(DEFAULT_SPOOL_PRESETS[0].id);
-        updateAllDisplays();
+        const id = el.spoolPresetSelect.value;
+        const idx = state.customSpools.findIndex(sp => sp.id === id);
+        if (idx >= 0) {
+          state.customSpools.splice(idx, 1);
+          saveCustomSpools();
+          renderSpoolDropdown('bambu_reusable_bare');
+          el.spoolTare.value = 210;
+          if (state.slots.length) {
+            const m = computeMetricsForLayer(state.currentLayer, state.layerProgress);
+            updateSpoolCheck(m.remG);
+          }
+        }
       });
 
-      // Initialize spool dropdown on startup
-      renderSpoolDropdown(DEFAULT_SPOOL_PRESETS[0].id);
+      // Diagnostics toggle
+      el.diagToggle.addEventListener('click', () => {
+        const isHidden = el.diagBody.classList.toggle('hidden');
+        el.diagChevron.style.transform = isHidden ? '' : 'rotate(180deg)';
+      });
 
       // Keep Estimated Finish Time live as real-world time advances
       setInterval(() => {
-        if (state.slots.length && state.totalPrintSec > 0) {
+        if (state.slots.length && state.totalPrintSec > 0 && !state.realtimeActive) {
           updateTimeDisplays();
         }
       }, 15000);
 
-      // Collapsible Parser Diagnostics
-      el.diagToggle.addEventListener('click', () => {
-        const isHidden = el.diagBody.classList.toggle('hidden');
-        el.diagChevron.style.transform = isHidden ? 'rotate(0deg)' : 'rotate(180deg)';
-      });
+      // Initialize spool preset dropdown on load
+      loadCustomSpools();
+      renderSpoolDropdown('bambu_reusable_bare');
+      el.spoolTare.value = 210;
     })();
   </script>
 </body>
