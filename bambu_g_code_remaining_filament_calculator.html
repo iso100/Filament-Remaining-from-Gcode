@@ -1,0 +1,1399 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bambu G-Code Remaining Filament Calculator</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            bg: '#0f1115',
+            surface: '#161920',
+            surfaceHover: '#1c2029',
+            borderSubtle: '#262b36',
+            bambu: '#00AE42',
+            bambuDark: '#008c35',
+            amberWarn: '#f59e0b',
+            redDeficit: '#ef4444',
+          },
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Fonts: Inter & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- JSZip for .gcode.3mf extraction -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
+  <style>
+    body {
+      background-color: #0f1115;
+      color: #e5e7eb;
+      font-family: 'Inter', system-ui, sans-serif;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    /* Custom industrial range slider */
+    input[type="range"].bambu-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"].bambu-slider::-webkit-slider-runnable-track {
+      height: 6px;
+      border-radius: 9999px;
+      background: #262b36;
+    }
+    input[type="range"].bambu-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #00AE42;
+      border: 2px solid #0f1115;
+      margin-top: -6px;
+      box-shadow: 0 0 0 2px rgba(0, 174, 66, 0.25);
+      transition: transform 0.1s ease, box-shadow 0.1s ease;
+    }
+    input[type="range"].bambu-slider::-webkit-slider-thumb:hover {
+      transform: scale(1.12);
+      box-shadow: 0 0 0 4px rgba(0, 174, 66, 0.35);
+    }
+    input[type="range"].bambu-slider::-moz-range-track {
+      height: 6px;
+      border-radius: 9999px;
+      background: #262b36;
+    }
+    input[type="range"].bambu-slider::-moz-range-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #00AE42;
+      border: 2px solid #0f1115;
+      box-shadow: 0 0 0 2px rgba(0, 174, 66, 0.25);
+    }
+    /* Hide number input spinners for cleaner industrial look */
+    input[type="number"]::-webkit-inner-spin-button,
+    input[type="number"]::-webkit-outer-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    input[type="number"] {
+      -moz-appearance: textfield;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-bambu/30 selection:text-white">
+  <!-- Main App Container -->
+  <div class="max-w-7xl mx-auto px-3 sm:px-5 lg:px-6 py-4 sm:py-6 space-y-4">
+
+    <!-- Top Header Bar -->
+    <header class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-borderSubtle">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-bambu/15 border border-bambu/40 flex items-center justify-center shrink-0">
+          <!-- Spool / Filament SVG Icon -->
+          <svg class="w-5 h-5 text-bambu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M12 3v6"></path>
+            <path d="M12 15v6"></path>
+            <path d="M3 12h6"></path>
+            <path d="M15 12h6"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-base sm:text-lg font-semibold tracking-tight text-white leading-tight">
+            Bambu G-Code Remaining Filament Calculator
+          </h1>
+          <p class="text-xs text-gray-400">
+            Client-side <span class="font-mono text-gray-300">.gcode</span> &amp; <span class="font-mono text-gray-300">.gcode.3mf</span> analyzer &middot; Zero upload, runs locally in your browser
+          </p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- Plate selector (shown when 3MF has multiple plates) -->
+        <div id="plateSelectorWrap" class="hidden items-center gap-2 bg-surface border border-borderSubtle rounded-lg px-2.5 py-1.5">
+          <label for="plateSelect" class="text-xs text-gray-400 font-medium">Plate:</label>
+          <select id="plateSelect" class="bg-bg text-xs font-mono text-white border border-borderSubtle rounded px-2 py-1 focus:outline-none focus:border-bambu"></select>
+        </div>
+
+        <button id="btnSample" type="button" class="px-3 py-1.5 text-xs font-medium rounded-lg bg-surface hover:bg-surfaceHover border border-borderSubtle text-gray-200 hover:text-white transition-colors flex items-center gap-1.5">
+          <svg class="w-3.5 h-3.5 text-bambu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon>
+          </svg>
+          Load Sample Data
+        </button>
+
+        <button id="btnNewFile" type="button" class="hidden px-3 py-1.5 text-xs font-medium rounded-lg bg-bambu/15 hover:bg-bambu/25 border border-bambu/40 text-bambu transition-colors">
+          Open Another File
+        </button>
+      </div>
+    </header>
+
+    <!-- Inline Error / Info Banner -->
+    <div id="statusBanner" class="hidden rounded-lg px-4 py-2.5 text-xs font-medium border flex items-center justify-between gap-3">
+      <span id="statusBannerText"></span>
+      <button id="statusBannerClose" type="button" class="text-current opacity-70 hover:opacity-100 font-mono text-sm leading-none">&times;</button>
+    </div>
+
+    <!-- Dropzone Section -->
+    <section id="dropzoneSection" class="bg-surface border-2 border-dashed border-borderSubtle hover:border-bambu/60 rounded-xl p-6 sm:p-10 text-center transition-colors cursor-pointer relative">
+      <input id="fileInput" type="file" accept=".gcode,.3mf" class="hidden" />
+      <div id="dropzoneIdle" class="space-y-3 max-w-md mx-auto">
+        <div class="w-12 h-12 mx-auto rounded-xl bg-bg border border-borderSubtle flex items-center justify-center text-gray-400">
+          <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+        </div>
+        <div>
+          <p class="text-sm font-medium text-white">Drop a Bambu Studio <span class="font-mono text-bambu">.gcode</span> or <span class="font-mono text-bambu">.gcode.3mf</span> file here</p>
+          <p class="text-xs text-gray-400 mt-1">or click to browse local files. Handles 100MB+ files in a background Web Worker.</p>
+        </div>
+      </div>
+
+      <!-- Parsing Progress State -->
+      <div id="dropzoneProgress" class="hidden space-y-3 max-w-md mx-auto">
+        <div class="flex items-center justify-between text-xs font-mono">
+          <span id="progressLabel" class="text-gray-300">Reading file...</span>
+          <span id="progressPct" class="text-bambu font-semibold tabular-nums">0%</span>
+        </div>
+        <div class="w-full h-2 bg-bg rounded-full overflow-hidden border border-borderSubtle">
+          <div id="progressBar" class="h-full bg-bambu transition-all duration-100" style="width: 0%"></div>
+        </div>
+        <p id="progressSub" class="text-[11px] text-gray-500 font-mono truncate"></p>
+      </div>
+    </section>
+
+    <!-- Main Dashboard (Hidden until file is parsed) -->
+    <main id="dashboard" class="hidden space-y-4">
+
+      <!-- File Info Strip -->
+      <div class="bg-surface border border-borderSubtle rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2 h-2 rounded-full bg-bambu shrink-0"></span>
+          <span id="fileNameDisplay" class="font-mono text-white font-medium truncate"></span>
+          <span id="fileSizeDisplay" class="font-mono text-gray-500 shrink-0"></span>
+        </div>
+        <div class="flex items-center gap-4 font-mono text-gray-400 tabular-nums">
+          <span>Layers: <strong id="metaTotalLayers" class="text-gray-200">0</strong></span>
+          <span>Slots: <strong id="metaSlotCount" class="text-gray-200">1</strong></span>
+          <span>Parse: <strong id="metaParseTime" class="text-gray-200">0ms</strong></span>
+        </div>
+      </div>
+
+      <!-- Layer Selector Panel -->
+      <section class="bg-surface border border-borderSubtle rounded-xl p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <label for="layerInput" class="text-xs font-semibold uppercase tracking-wider text-gray-400">Current Layer</label>
+            <div class="flex items-center gap-1">
+              <button data-nudge="-10" type="button" class="nudge-btn px-2 py-1 text-xs font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">-10</button>
+              <button data-nudge="-1" type="button" class="nudge-btn px-2.5 py-1 text-xs font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">-1</button>
+              <input id="layerInput" type="number" min="1" value="1" class="w-20 text-center font-mono text-sm font-bold text-white bg-bg border border-bambu/60 rounded-lg py-1 px-2 focus:outline-none focus:ring-1 focus:ring-bambu tabular-nums" />
+              <button data-nudge="1" type="button" class="nudge-btn px-2.5 py-1 text-xs font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">+1</button>
+              <button data-nudge="10" type="button" class="nudge-btn px-2 py-1 text-xs font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">+10</button>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-3 font-mono text-xs tabular-nums">
+            <span class="text-gray-400">Layer <strong id="layerFraction" class="text-white">1 / 1</strong></span>
+            <span class="px-2 py-0.5 rounded bg-bg border border-borderSubtle text-bambu font-semibold" id="layerPctBadge">0.0%</span>
+          </div>
+        </div>
+
+        <input id="layerSlider" type="range" min="1" max="1" value="1" class="w-full bambu-slider" />
+      </section>
+
+      <!-- Primary Metrics Dashboard -->
+      <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <!-- Remaining Meters -->
+        <div class="bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col justify-between">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Remaining Filament (m)</span>
+          <div class="mt-2 flex items-baseline gap-1.5">
+            <span id="metricRemMeters" class="font-mono text-2xl sm:text-3xl font-bold text-bambu tabular-nums">0.00</span>
+            <span class="font-mono text-xs text-gray-400">m</span>
+          </div>
+          <span id="metricTotalMetersSub" class="mt-1.5 text-[11px] font-mono text-gray-500 tabular-nums">of 0.00 m total</span>
+        </div>
+
+        <!-- Remaining Grams -->
+        <div class="bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col justify-between">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Remaining Filament (g)</span>
+          <div class="mt-2 flex items-baseline gap-1.5">
+            <span id="metricRemGrams" class="font-mono text-2xl sm:text-3xl font-bold text-white tabular-nums">0.00</span>
+            <span class="font-mono text-xs text-gray-400">g</span>
+          </div>
+          <span id="metricTotalGramsSub" class="mt-1.5 text-[11px] font-mono text-gray-500 tabular-nums">of 0.00 g total</span>
+        </div>
+
+        <!-- Already Extruded -->
+        <div class="bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col justify-between">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Already Extruded</span>
+          <div class="mt-2 flex items-baseline gap-2">
+            <span id="metricExtGrams" class="font-mono text-xl sm:text-2xl font-bold text-gray-200 tabular-nums">0.00</span>
+            <span class="font-mono text-xs text-gray-400">g</span>
+          </div>
+          <span id="metricExtMeters" class="mt-1.5 text-[11px] font-mono text-gray-400 tabular-nums">0.00 m extruded</span>
+        </div>
+
+        <!-- Filament Remaining % vs Layer Progress % -->
+        <div class="bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col justify-between">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Filament vs. Layer Progress</span>
+          <div class="mt-2 space-y-2">
+            <div>
+              <div class="flex justify-between text-[11px] font-mono tabular-nums mb-0.5">
+                <span class="text-gray-400">Filament Rem.</span>
+                <span id="metricFilRemPct" class="text-bambu font-semibold">100.0%</span>
+              </div>
+              <div class="w-full h-1.5 bg-bg rounded-full overflow-hidden">
+                <div id="barFilRem" class="h-full bg-bambu" style="width: 100%"></div>
+              </div>
+            </div>
+            <div>
+              <div class="flex justify-between text-[11px] font-mono tabular-nums mb-0.5">
+                <span class="text-gray-400">Layer Progress</span>
+                <span id="metricLayerProgPct" class="text-gray-300 font-semibold">0.0%</span>
+              </div>
+              <div class="w-full h-1.5 bg-bg rounded-full overflow-hidden">
+                <div id="barLayerProg" class="h-full bg-gray-400" style="width: 0%"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Chart + Spool Weight Check Grid -->
+      <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <!-- Interactive Filament Profile Chart -->
+        <div class="lg:col-span-2 bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-gray-300">Filament Profile Across Layers</h2>
+              <p class="text-[11px] text-gray-500">Click or drag on chart to scrub current layer</p>
+            </div>
+            <div class="flex items-center gap-3 text-[11px] font-mono text-gray-400">
+              <span class="flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-bambu inline-block"></span>Remaining (g)</span>
+              <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 bg-bambu/30 border border-bambu/50 inline-block rounded-xs"></span>Layer Extrusion</span>
+            </div>
+          </div>
+          <div id="chartContainer" class="relative w-full h-56 sm:h-64 bg-bg rounded-lg border border-borderSubtle overflow-hidden select-none touch-none">
+            <canvas id="profileCanvas" class="block w-full h-full cursor-crosshair"></canvas>
+          </div>
+        </div>
+
+        <!-- Spool Weight Check (Margin Calculator) -->
+        <div class="bg-surface border border-borderSubtle rounded-xl p-4 flex flex-col justify-between space-y-3">
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-gray-300">Spool Weight Check</h2>
+              <span id="spoolStatusBadge" class="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-bg border border-borderSubtle text-gray-400">
+                ENTER WEIGHT
+              </span>
+            </div>
+            <p class="text-[11px] text-gray-500 mt-0.5">Weigh spool on a scale to verify margin</p>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <label for="spoolMeasured" class="block text-[11px] font-medium text-gray-400 mb-1">Measured Spool Weight (g)</label>
+              <input id="spoolMeasured" type="number" min="0" step="1" placeholder="e.g. 420" class="w-full font-mono text-sm text-white bg-bg border border-borderSubtle rounded-lg px-3 py-2 focus:outline-none focus:border-bambu tabular-nums" />
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between mb-1">
+                <label for="spoolTare" class="text-[11px] font-medium text-gray-400">Empty Spool Tare (g)</label>
+                <span class="text-[10px] font-mono text-gray-500">Presets:</span>
+              </div>
+              <input id="spoolTare" type="number" min="0" step="1" value="250" class="w-full font-mono text-sm text-white bg-bg border border-borderSubtle rounded-lg px-3 py-2 focus:outline-none focus:border-bambu tabular-nums" />
+              <div class="grid grid-cols-2 gap-1.5 mt-2">
+                <button type="button" data-tare="250" class="tare-preset px-2 py-1 text-[11px] font-mono rounded bg-bg hover:bg-surfaceHover border border-bambu/50 text-bambu transition-colors">Bambu Reusable (250g)</button>
+                <button type="button" data-tare="260" class="tare-preset px-2 py-1 text-[11px] font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">High-Temp (260g)</button>
+                <button type="button" data-tare="190" class="tare-preset px-2 py-1 text-[11px] font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">Cardboard (190g)</button>
+                <button type="button" data-tare="custom" class="tare-preset px-2 py-1 text-[11px] font-mono rounded bg-bg hover:bg-surfaceHover border border-borderSubtle text-gray-300 transition-colors">Custom</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-borderSubtle grid grid-cols-2 gap-2 font-mono tabular-nums">
+            <div class="bg-bg rounded-lg p-2.5 border border-borderSubtle">
+              <div class="text-[10px] text-gray-500 uppercase">Net Available</div>
+              <div id="spoolNetAvail" class="text-sm font-bold text-white mt-0.5">-- g</div>
+            </div>
+            <div class="bg-bg rounded-lg p-2.5 border border-borderSubtle">
+              <div class="text-[10px] text-gray-500 uppercase">Margin (+/-)</div>
+              <div id="spoolMargin" class="text-sm font-bold text-gray-400 mt-0.5">-- g</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Per-Slot / Material Table & Overrides -->
+      <section class="bg-surface border border-borderSubtle rounded-xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-borderSubtle flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-gray-300">Per-Slot / Material Breakdown &amp; Overrides</h2>
+            <p class="text-[11px] text-gray-500">Edit diameter or density to recalculate grams instantaneously</p>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="bg-bg/70 border-b border-borderSubtle text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                <th class="py-2.5 px-4">Slot</th>
+                <th class="py-2.5 px-4">Material</th>
+                <th class="py-2.5 px-4">Diameter (mm)</th>
+                <th class="py-2.5 px-4">Density (g/cm&sup3;)</th>
+                <th class="py-2.5 px-4 text-right">Remaining (m)</th>
+                <th class="py-2.5 px-4 text-right">Remaining (g)</th>
+                <th class="py-2.5 px-4 text-right">Full Job (g)</th>
+              </tr>
+            </thead>
+            <tbody id="slotTableBody" class="divide-y divide-borderSubtle text-xs font-mono tabular-nums">
+              <!-- Populated dynamically -->
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Sanity Check Footer -->
+      <footer class="bg-surface border border-borderSubtle rounded-xl px-4 py-3 text-xs space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold uppercase tracking-wider text-gray-400 text-[11px]">Slicer Header Sanity Check</span>
+          <span id="sanityVarianceBadge" class="font-mono text-[11px] px-2 py-0.5 rounded bg-bg border border-borderSubtle text-gray-300 tabular-nums"></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-1 font-mono text-gray-300 tabular-nums">
+          <span>Computed Full Print: <strong id="sanityComputed" class="text-white">--</strong></span>
+          <span>Header Reported: <strong id="sanityHeader" class="text-gray-200">--</strong></span>
+        </div>
+        <p id="sanityNote" class="text-[11px] text-gray-500"></p>
+      </footer>
+
+    </main>
+  </div>
+
+  <!-- Application Script -->
+  <script>
+    (() => {
+      // =========================================================================
+      // 1. STATE MANAGEMENT
+      // =========================================================================
+      const state = {
+        fileName: '',
+        fileSize: 0,
+        parseTimeMs: 0,
+        zipInstance: null,
+        plateNames: [],
+        activePlate: '',
+
+        maxLayer: 1,
+        currentLayer: 1,
+        // Array of slot objects: { id, type, color, diameter, density, prefixMm: Float64Array, layerMm: Float64Array, totalMm }
+        slots: [],
+        headerTotalG: null,
+        headerTotalM: null,
+      };
+
+      // =========================================================================
+      // 2. DOM REFERENCES
+      // =========================================================================
+      const el = {
+        dropzoneSection: document.getElementById('dropzoneSection'),
+        dropzoneIdle: document.getElementById('dropzoneIdle'),
+        dropzoneProgress: document.getElementById('dropzoneProgress'),
+        progressLabel: document.getElementById('progressLabel'),
+        progressPct: document.getElementById('progressPct'),
+        progressBar: document.getElementById('progressBar'),
+        progressSub: document.getElementById('progressSub'),
+        fileInput: document.getElementById('fileInput'),
+        btnSample: document.getElementById('btnSample'),
+        btnNewFile: document.getElementById('btnNewFile'),
+        plateSelectorWrap: document.getElementById('plateSelectorWrap'),
+        plateSelect: document.getElementById('plateSelect'),
+        statusBanner: document.getElementById('statusBanner'),
+        statusBannerText: document.getElementById('statusBannerText'),
+        statusBannerClose: document.getElementById('statusBannerClose'),
+        dashboard: document.getElementById('dashboard'),
+
+        fileNameDisplay: document.getElementById('fileNameDisplay'),
+        fileSizeDisplay: document.getElementById('fileSizeDisplay'),
+        metaTotalLayers: document.getElementById('metaTotalLayers'),
+        metaSlotCount: document.getElementById('metaSlotCount'),
+        metaParseTime: document.getElementById('metaParseTime'),
+
+        layerInput: document.getElementById('layerInput'),
+        layerSlider: document.getElementById('layerSlider'),
+        layerFraction: document.getElementById('layerFraction'),
+        layerPctBadge: document.getElementById('layerPctBadge'),
+
+        metricRemMeters: document.getElementById('metricRemMeters'),
+        metricTotalMetersSub: document.getElementById('metricTotalMetersSub'),
+        metricRemGrams: document.getElementById('metricRemGrams'),
+        metricTotalGramsSub: document.getElementById('metricTotalGramsSub'),
+        metricExtGrams: document.getElementById('metricExtGrams'),
+        metricExtMeters: document.getElementById('metricExtMeters'),
+        metricFilRemPct: document.getElementById('metricFilRemPct'),
+        barFilRem: document.getElementById('barFilRem'),
+        metricLayerProgPct: document.getElementById('metricLayerProgPct'),
+        barLayerProg: document.getElementById('barLayerProg'),
+
+        spoolMeasured: document.getElementById('spoolMeasured'),
+        spoolTare: document.getElementById('spoolTare'),
+        spoolNetAvail: document.getElementById('spoolNetAvail'),
+        spoolMargin: document.getElementById('spoolMargin'),
+        spoolStatusBadge: document.getElementById('spoolStatusBadge'),
+
+        chartContainer: document.getElementById('chartContainer'),
+        profileCanvas: document.getElementById('profileCanvas'),
+        slotTableBody: document.getElementById('slotTableBody'),
+
+        sanityComputed: document.getElementById('sanityComputed'),
+        sanityHeader: document.getElementById('sanityHeader'),
+        sanityVarianceBadge: document.getElementById('sanityVarianceBadge'),
+        sanityNote: document.getElementById('sanityNote'),
+      };
+
+      // =========================================================================
+      // 3. HELPER UTILITIES
+      // =========================================================================
+      function showBanner(msg, type = 'error') {
+        el.statusBannerText.textContent = msg;
+        el.statusBanner.classList.remove('hidden', 'bg-redDeficit/15', 'border-redDeficit/40', 'text-redDeficit', 'bg-bambu/15', 'border-bambu/40', 'text-bambu');
+        if (type === 'error') {
+          el.statusBanner.classList.add('bg-redDeficit/15', 'border-redDeficit/40', 'text-redDeficit');
+        } else {
+          el.statusBanner.classList.add('bg-bambu/15', 'border-bambu/40', 'text-bambu');
+        }
+      }
+
+      function hideBanner() {
+        el.statusBanner.classList.add('hidden');
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes) return '0 B';
+        const k = 1024;
+        const sizes = ['B', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
+      }
+
+      function mmToGrams(mm, diameter, density) {
+        return (mm * Math.PI * Math.pow(diameter / 2, 2) / 1000) * density;
+      }
+
+      function setProgress(pct, label, sub = '') {
+        el.dropzoneIdle.classList.add('hidden');
+        el.dropzoneProgress.classList.remove('hidden');
+        el.progressBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+        el.progressPct.textContent = `${Math.round(pct)}%`;
+        if (label) el.progressLabel.textContent = label;
+        el.progressSub.textContent = sub;
+      }
+
+      function resetDropzoneUI() {
+        el.dropzoneProgress.classList.add('hidden');
+        el.dropzoneIdle.classList.remove('hidden');
+      }
+
+      // =========================================================================
+      // 4. INLINE BLOB WEB WORKER FOR NON-BLOCKING G-CODE PARSING
+      // =========================================================================
+      const workerCode = `
+        self.onmessage = function(e) {
+          const { buffer } = e.data;
+          const t0 = performance.now();
+          const bytes = new Uint8Array(buffer);
+          const totalBytes = bytes.length;
+          const decoder = new TextDecoder('utf-8');
+
+          let densities = [1.24];
+          let diameters = [1.75];
+          let types = [];
+          let colours = [];
+          let headerTotalG = null;
+          let headerTotalM = null;
+
+          let inConfig = false;
+          let layer = 0;
+          let maxLayer = 0;
+          let changeLayerCount = 0;
+          let sawExplicitLayer = false;
+          let relative = true; // Bambu defaults to M83 relative extrusion
+          let lastE = 0.0;
+          let slot = 0;
+
+          // Map<slotIndex, Array<number>> where index = layer (0 = pre-layer/start gcode)
+          const slotLayerMm = new Map();
+          function addExtrusion(sIdx, lyr, delta) {
+            let arr = slotLayerMm.get(sIdx);
+            if (!arr) {
+              arr = [];
+              slotLayerMm.set(sIdx, arr);
+            }
+            arr[lyr] = (arr[lyr] || 0) + delta;
+          }
+
+          const reNum = /\\d+(?:\\.\\d+)?/g;
+          const reLayer = /^;\\s*layer num\\/total_layer_count:\\s*(\\d+)\\//;
+          const reM73 = /^M73\\b.*\\bL(\\d+)\\b/;
+          const reE = /\\bE([+-]?\\d*\\.?\\d+)/;
+          const reTool = /^T(\\d+)\\b/;
+          const reM620 = /^M620\\b.*\\bS(\\d+)/;
+          const reDensity = /^;\\s*filament_density\\s*[:=]/;
+          const reDiameter = /^;\\s*filament_diameter\\s*[:=]/;
+          const reType = /^;\\s*filament_type\\s*[:=]\\s*(.+)$/;
+          const reColour = /^;\\s*filament_colour\\s*[:=]\\s*(.+)$/;
+          const reTotalWeight = /^;\\s*total filament weight/i;
+          const reTotalLength = /^;\\s*total filament length/i;
+
+          function processLine(raw) {
+            const s = raw.trim();
+            if (!s) return;
+
+            if (s.startsWith('; EXECUTABLE_BLOCK_END') || s.startsWith('; CONFIG_BLOCK_START')) {
+              inConfig = true;
+              return;
+            }
+
+            if (s.charCodeAt(0) === 59) { // ';'
+              if (reDensity.test(s)) {
+                const m = s.match(reNum);
+                if (m && m.length) densities = m.map(Number);
+                return;
+              }
+              if (reDiameter.test(s)) {
+                const m = s.match(reNum);
+                if (m && m.length) diameters = m.map(Number);
+                return;
+              }
+              if (reType.test(s)) {
+                const m = s.match(reType);
+                if (m) types = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+                return;
+              }
+              if (reColour.test(s)) {
+                const m = s.match(reColour);
+                if (m) colours = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+                return;
+              }
+              if (reTotalWeight.test(s)) {
+                const m = s.match(reNum);
+                if (m && m.length) headerTotalG = m.reduce((acc, v) => acc + parseFloat(v), 0);
+                return;
+              }
+              if (reTotalLength.test(s)) {
+                const m = s.match(reNum);
+                if (m && m.length) {
+                  const sum = m.reduce((acc, v) => acc + parseFloat(v), 0);
+                  // Bambu header reports total filament length in mm if [mm] is present, otherwise check unit
+                  headerTotalM = /\\[mm\\]/i.test(s) ? sum / 1000 : (sum > 5000 ? sum / 1000 : sum);
+                }
+                return;
+              }
+
+              if (inConfig) return;
+
+              if (s === '; CHANGE_LAYER') {
+                changeLayerCount++;
+                if (!sawExplicitLayer) {
+                  layer = changeLayerCount;
+                  if (layer > maxLayer) maxLayer = layer;
+                }
+                return;
+              }
+              const lm = s.match(reLayer);
+              if (lm) {
+                sawExplicitLayer = true;
+                layer = parseInt(lm[1], 10);
+                if (layer > maxLayer) maxLayer = layer;
+                return;
+              }
+              return;
+            }
+
+            if (inConfig) return;
+
+            // Strip inline comment
+            const semi = s.indexOf(';');
+            const code = semi >= 0 ? s.slice(0, semi).trim() : s;
+            if (!code) return;
+
+            const c0 = code.charCodeAt(0);
+            if (c0 === 71) { // 'G'
+              const c1 = code.charCodeAt(1);
+              if ((c1 === 48 || c1 === 49 || c1 === 50 || c1 === 51) && code.charCodeAt(2) === 32) {
+                // G0 / G1 / G2 / G3
+                const em = code.match(reE);
+                if (em) {
+                  const val = parseFloat(em[1]);
+                  const delta = relative ? val : (val - lastE);
+                  if (!relative) lastE = val;
+                  addExtrusion(slot, layer, delta);
+                }
+              } else if (code.startsWith('G92')) {
+                const em = code.match(reE);
+                if (em) lastE = parseFloat(em[1]);
+              }
+            } else if (c0 === 77) { // 'M'
+              if (code.startsWith('M83')) {
+                relative = true;
+              } else if (code.startsWith('M82')) {
+                relative = false;
+              } else if (code.startsWith('M73')) {
+                const m73 = code.match(reM73);
+                if (m73) {
+                  sawExplicitLayer = true;
+                  layer = parseInt(m73[1], 10);
+                  if (layer > maxLayer) maxLayer = layer;
+                }
+              } else if (code.startsWith('M620')) {
+                const m620 = code.match(reM620);
+                if (m620) {
+                  const sVal = parseInt(m620[1], 10);
+                  if (sVal < 32) slot = sVal; // Ignore S255 unload / special codes
+                }
+              }
+            } else if (c0 === 84) { // 'T'
+              const tm = code.match(reTool);
+              if (tm) {
+                const tVal = parseInt(tm[1], 10);
+                if (tVal < 32) slot = tVal; // Ignore T255, T1000, etc.
+              }
+            }
+          }
+
+          // Chunked decode to keep memory low and report smooth progress
+          const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB
+          let offset = 0;
+          let leftover = '';
+          let lastPct = -1;
+
+          while (offset < totalBytes) {
+            const end = Math.min(offset + CHUNK_SIZE, totalBytes);
+            const chunkText = decoder.decode(bytes.subarray(offset, end), { stream: end < totalBytes });
+            const combined = leftover + chunkText;
+            const lines = combined.split(/\\r?\\n/);
+            leftover = end < totalBytes ? lines.pop() : '';
+
+            for (let i = 0; i < lines.length; i++) {
+              processLine(lines[i]);
+            }
+
+            offset = end;
+            const pct = Math.floor((offset / totalBytes) * 100);
+            if (pct !== lastPct) {
+              lastPct = pct;
+              self.postMessage({ type: 'progress', pct });
+            }
+          }
+          if (leftover) processLine(leftover);
+
+          if (maxLayer < 1) maxLayer = 1;
+
+          // Build compact typed arrays (prefixMm & layerMm) for O(1) scrubbing
+          const sortedSlotIds = Array.from(slotLayerMm.keys()).sort((a, b) => a - b);
+          if (sortedSlotIds.length === 0) sortedSlotIds.push(0);
+
+          const slotsOut = sortedSlotIds.map(id => {
+            const rawArr = slotLayerMm.get(id) || [];
+            const layerMm = new Float64Array(maxLayer + 1);
+            const prefixMm = new Float64Array(maxLayer + 1);
+            let running = 0;
+            for (let l = 0; l <= maxLayer; l++) {
+              const v = rawArr[l] || 0;
+              layerMm[l] = v;
+              running += v;
+              prefixMm[l] = running;
+            }
+            return {
+              id,
+              type: types[id] || types[0] || 'PLA',
+              color: colours[id] || colours[0] || '#00AE42',
+              diameter: diameters[id] || diameters[0] || 1.75,
+              density: densities[id] || densities[0] || 1.24,
+              layerMm,
+              prefixMm,
+              totalMm: running,
+            };
+          });
+
+          const parseTimeMs = Math.round(performance.now() - t0);
+          self.postMessage({
+            type: 'done',
+            data: {
+              maxLayer,
+              slots: slotsOut,
+              headerTotalG,
+              headerTotalM,
+              parseTimeMs,
+            }
+          });
+        };
+      `;
+
+      let activeWorker = null;
+
+      function parseBufferInWorker(arrayBuffer) {
+        return new Promise((resolve, reject) => {
+          if (activeWorker) {
+            activeWorker.terminate();
+            activeWorker = null;
+          }
+          const blob = new Blob([workerCode], { type: 'application/javascript' });
+          const workerUrl = URL.createObjectURL(blob);
+          const worker = new Worker(workerUrl);
+          activeWorker = worker;
+
+          worker.onmessage = (e) => {
+            if (e.data.type === 'progress') {
+              setProgress(e.data.pct, 'Parsing G-code...', state.fileName);
+            } else if (e.data.type === 'done') {
+              URL.revokeObjectURL(workerUrl);
+              worker.terminate();
+              activeWorker = null;
+              resolve(e.data.data);
+            }
+          };
+
+          worker.onerror = (err) => {
+            URL.revokeObjectURL(workerUrl);
+            worker.terminate();
+            activeWorker = null;
+            reject(new Error(err.message || 'Worker parsing failed.'));
+          };
+
+          worker.postMessage({ buffer: arrayBuffer }, [arrayBuffer]);
+        });
+      }
+
+      // =========================================================================
+      // 5. FILE LOADING (.gcode & .gcode.3mf)
+      // =========================================================================
+      async function handleFile(file) {
+        hideBanner();
+        if (!file) return;
+        const nameLower = file.name.toLowerCase();
+        if (!nameLower.endsWith('.gcode') && !nameLower.endsWith('.3mf')) {
+          showBanner('Unsupported file type. Please select a .gcode or .gcode.3mf file.');
+          return;
+        }
+
+        state.fileName = file.name;
+        state.fileSize = file.size;
+        state.zipInstance = null;
+        state.plateNames = [];
+        el.plateSelectorWrap.classList.add('hidden');
+        el.plateSelectorWrap.classList.remove('flex');
+
+        el.dropzoneSection.classList.remove('hidden');
+        setProgress(5, 'Reading file...', `${file.name} (${formatBytes(file.size)})`);
+
+        try {
+          if (nameLower.endsWith('.3mf')) {
+            if (typeof JSZip === 'undefined') {
+              throw new Error('JSZip failed to load. Check your internet connection.');
+            }
+            setProgress(15, 'Extracting .3mf archive...', file.name);
+            const zip = await JSZip.loadAsync(file);
+            const plates = Object.keys(zip.files)
+              .filter(n => /^Metadata\/plate_\d+\.gcode$/i.test(n))
+              .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+            if (plates.length === 0) {
+              throw new Error('No Metadata/plate_*.gcode found inside this .3mf archive. Make sure it is a sliced .gcode.3mf file.');
+            }
+
+            state.zipInstance = zip;
+            state.plateNames = plates;
+
+            if (plates.length > 1) {
+              el.plateSelect.innerHTML = plates.map(p => {
+                const label = p.replace('Metadata/', '').replace('.gcode', '');
+                return `<option value="${p}">${label}</option>`;
+              }).join('');
+              el.plateSelectorWrap.classList.remove('hidden');
+              el.plateSelectorWrap.classList.add('flex');
+            }
+
+            await loadPlateFromZip(plates[0]);
+          } else {
+            const buffer = await file.arrayBuffer();
+            const parsed = await parseBufferInWorker(buffer);
+            applyParsedData(parsed);
+          }
+        } catch (err) {
+          resetDropzoneUI();
+          showBanner(err.message || 'Failed to parse file.');
+        }
+      }
+
+      async function loadPlateFromZip(platePath) {
+        if (!state.zipInstance) return;
+        state.activePlate = platePath;
+        el.dropzoneSection.classList.remove('hidden');
+        setProgress(25, `Extracting ${platePath.replace('Metadata/', '')}...`, state.fileName);
+        try {
+          const buffer = await state.zipInstance.file(platePath).async('arraybuffer');
+          const parsed = await parseBufferInWorker(buffer);
+          applyParsedData(parsed);
+        } catch (err) {
+          resetDropzoneUI();
+          showBanner(err.message || 'Failed to extract plate G-code.');
+        }
+      }
+
+      function applyParsedData(parsed) {
+        state.maxLayer = parsed.maxLayer;
+        state.currentLayer = Math.min(Math.max(1, Math.round(parsed.maxLayer * 0.4)), parsed.maxLayer);
+        state.slots = parsed.slots;
+        state.headerTotalG = parsed.headerTotalG;
+        state.headerTotalM = parsed.headerTotalM;
+        state.parseTimeMs = parsed.parseTimeMs;
+
+        // Update UI chrome
+        resetDropzoneUI();
+        el.dropzoneSection.classList.add('hidden');
+        el.dashboard.classList.remove('hidden');
+        el.btnNewFile.classList.remove('hidden');
+
+        el.fileNameDisplay.textContent = state.activePlate
+          ? `${state.fileName} (${state.activePlate.replace('Metadata/', '')})`
+          : state.fileName;
+        el.fileSizeDisplay.textContent = formatBytes(state.fileSize);
+        el.metaTotalLayers.textContent = state.maxLayer;
+        el.metaSlotCount.textContent = state.slots.length;
+        el.metaParseTime.textContent = `${state.parseTimeMs}ms`;
+
+        el.layerInput.max = state.maxLayer;
+        el.layerSlider.max = state.maxLayer;
+
+        buildSlotTable();
+        setLayer(state.currentLayer);
+      }
+
+      // =========================================================================
+      // 6. O(1) CALCULATIONS & LIVE DASHBOARD UPDATES
+      // =========================================================================
+      function computeMetricsForLayer(layer) {
+        let totalMm = 0;
+        let remMm = 0;
+        let totalG = 0;
+        let remG = 0;
+
+        const perSlot = state.slots.map(s => {
+          const extrudedBeforeLayer = layer > 0 ? s.prefixMm[layer - 1] : 0;
+          const sRemMm = Math.max(0, s.totalMm - extrudedBeforeLayer);
+          const sTotalG = mmToGrams(s.totalMm, s.diameter, s.density);
+          const sRemG = mmToGrams(sRemMm, s.diameter, s.density);
+
+          totalMm += s.totalMm;
+          remMm += sRemMm;
+          totalG += sTotalG;
+          remG += sRemG;
+
+          return { id: s.id, remMm: sRemMm, remG: sRemG, totalG: sTotalG };
+        });
+
+        return {
+          totalMm,
+          remMm,
+          extMm: Math.max(0, totalMm - remMm),
+          totalG,
+          remG,
+          extG: Math.max(0, totalG - remG),
+          perSlot,
+        };
+      }
+
+      function setLayer(layerNum) {
+        const clamped = Math.max(1, Math.min(state.maxLayer, Math.round(layerNum)));
+        state.currentLayer = clamped;
+        el.layerInput.value = clamped;
+        el.layerSlider.value = clamped;
+        updateAllDisplays();
+      }
+
+      function updateAllDisplays() {
+        if (!state.slots.length) return;
+        const m = computeMetricsForLayer(state.currentLayer);
+        const layerPct = (state.currentLayer / state.maxLayer) * 100;
+        const filRemPct = m.totalMm > 0 ? (m.remMm / m.totalMm) * 100 : 0;
+
+        // Layer header
+        el.layerFraction.textContent = `${state.currentLayer} / ${state.maxLayer}`;
+        el.layerPctBadge.textContent = `${layerPct.toFixed(1)}%`;
+
+        // Primary metrics
+        el.metricRemMeters.textContent = (m.remMm / 1000).toFixed(2);
+        el.metricTotalMetersSub.textContent = `of ${(m.totalMm / 1000).toFixed(2)} m total`;
+        el.metricRemGrams.textContent = m.remG.toFixed(2);
+        el.metricTotalGramsSub.textContent = `of ${m.totalG.toFixed(2)} g total`;
+        el.metricExtGrams.textContent = m.extG.toFixed(2);
+        el.metricExtMeters.textContent = `${(m.extMm / 1000).toFixed(2)} m extruded`;
+
+        el.metricFilRemPct.textContent = `${filRemPct.toFixed(1)}%`;
+        el.barFilRem.style.width = `${filRemPct}%`;
+        el.metricLayerProgPct.textContent = `${layerPct.toFixed(1)}%`;
+        el.barLayerProg.style.width = `${layerPct}%`;
+
+        // Per-slot table numeric cells
+        m.perSlot.forEach(ps => {
+          const remMEl = document.getElementById(`slot-rem-m-${ps.id}`);
+          const remGEl = document.getElementById(`slot-rem-g-${ps.id}`);
+          const totGEl = document.getElementById(`slot-tot-g-${ps.id}`);
+          if (remMEl) remMEl.textContent = `${(ps.remMm / 1000).toFixed(2)} m`;
+          if (remGEl) remGEl.textContent = `${ps.remG.toFixed(2)} g`;
+          if (totGEl) totGEl.textContent = `${ps.totalG.toFixed(2)} g`;
+        });
+
+        // Spool weight check
+        updateSpoolCheck(m.remG);
+
+        // Sanity check footer
+        updateSanityFooter(m.totalG, m.totalMm / 1000);
+
+        // Redraw chart
+        drawChart();
+      }
+
+      function updateSpoolCheck(requiredGrams) {
+        const measured = parseFloat(el.spoolMeasured.value);
+        const tare = parseFloat(el.spoolTare.value) || 0;
+
+        if (isNaN(measured) || el.spoolMeasured.value.trim() === '') {
+          el.spoolNetAvail.textContent = '-- g';
+          el.spoolMargin.textContent = '-- g';
+          el.spoolMargin.className = 'text-sm font-bold text-gray-400 mt-0.5';
+          el.spoolStatusBadge.textContent = 'ENTER WEIGHT';
+          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-bg border border-borderSubtle text-gray-400';
+          return;
+        }
+
+        const netAvail = Math.max(0, measured - tare);
+        const margin = netAvail - requiredGrams;
+        el.spoolNetAvail.textContent = `${netAvail.toFixed(1)} g`;
+        el.spoolMargin.textContent = `${margin >= 0 ? '+' : ''}${margin.toFixed(1)} g`;
+
+        if (margin > 15) {
+          el.spoolMargin.className = 'text-sm font-bold text-bambu mt-0.5';
+          el.spoolStatusBadge.textContent = 'SUFFICIENT';
+          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-bambu/15 border border-bambu/40 text-bambu';
+        } else if (margin >= 0) {
+          el.spoolMargin.className = 'text-sm font-bold text-amberWarn mt-0.5';
+          el.spoolStatusBadge.textContent = 'TIGHT MARGIN';
+          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-amberWarn/15 border border-amberWarn/40 text-amberWarn';
+        } else {
+          el.spoolMargin.className = 'text-sm font-bold text-redDeficit mt-0.5';
+          el.spoolStatusBadge.textContent = 'INSUFFICIENT';
+          el.spoolStatusBadge.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-redDeficit/15 border border-redDeficit/40 text-redDeficit';
+        }
+      }
+
+      function updateSanityFooter(compG, compM) {
+        el.sanityComputed.textContent = `${compG.toFixed(2)} g / ${compM.toFixed(2)} m`;
+        if (state.headerTotalG !== null) {
+          const headerStr = state.headerTotalM !== null
+            ? `${state.headerTotalG.toFixed(2)} g / ${state.headerTotalM.toFixed(2)} m`
+            : `${state.headerTotalG.toFixed(2)} g`;
+          el.sanityHeader.textContent = headerStr;
+
+          const diffG = compG - state.headerTotalG;
+          const pct = state.headerTotalG > 0 ? (diffG / state.headerTotalG) * 100 : 0;
+          el.sanityVarianceBadge.textContent = `Variance: ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
+
+          if (Math.abs(pct) <= 2.5) {
+            el.sanityVarianceBadge.className = 'font-mono text-[11px] px-2 py-0.5 rounded bg-bambu/15 border border-bambu/40 text-bambu tabular-nums';
+            el.sanityNote.textContent = 'Computed extrusion matches slicer header within expected tolerance.';
+          } else {
+            el.sanityVarianceBadge.className = 'font-mono text-[11px] px-2 py-0.5 rounded bg-amberWarn/15 border border-amberWarn/40 text-amberWarn tabular-nums';
+            el.sanityNote.textContent = 'Delta detected: Firmware-side AMS flush/purge sequences or custom density overrides may account for the difference between parsed G1 E moves and slicer totals.';
+          }
+        } else {
+          el.sanityHeader.textContent = 'Not present in file';
+          el.sanityVarianceBadge.textContent = 'No header total';
+          el.sanityVarianceBadge.className = 'font-mono text-[11px] px-2 py-0.5 rounded bg-bg border border-borderSubtle text-gray-400 tabular-nums';
+          el.sanityNote.textContent = 'Slicer total filament weight comment was not found in the G-code header.';
+        }
+      }
+
+      function buildSlotTable() {
+        el.slotTableBody.innerHTML = state.slots.map((s, idx) => `
+          <tr class="hover:bg-surfaceHover/60 transition-colors">
+            <td class="py-2.5 px-4 font-semibold text-white">
+              <div class="flex items-center gap-2">
+                <span class="w-3 h-3 rounded-sm border border-white/20 shrink-0" style="background-color: ${s.color}"></span>
+                <span>T${s.id}</span>
+              </div>
+            </td>
+            <td class="py-2.5 px-4 text-gray-300">${s.type}</td>
+            <td class="py-2.5 px-4">
+              <input type="number" step="0.01" min="0.5" max="5" value="${s.diameter}" data-slot-idx="${idx}" data-field="diameter"
+                class="slot-override w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-bambu" />
+            </td>
+            <td class="py-2.5 px-4">
+              <input type="number" step="0.01" min="0.1" max="5" value="${s.density}" data-slot-idx="${idx}" data-field="density"
+                class="slot-override w-20 bg-bg border border-borderSubtle rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-bambu" />
+            </td>
+            <td id="slot-rem-m-${s.id}" class="py-2.5 px-4 text-right text-bambu font-semibold">0.00 m</td>
+            <td id="slot-rem-g-${s.id}" class="py-2.5 px-4 text-right text-white font-semibold">0.00 g</td>
+            <td id="slot-tot-g-${s.id}" class="py-2.5 px-4 text-right text-gray-400">0.00 g</td>
+          </tr>
+        `).join('');
+
+        el.slotTableBody.querySelectorAll('.slot-override').forEach(inp => {
+          inp.addEventListener('input', (e) => {
+            const idx = parseInt(e.target.dataset.slotIdx, 10);
+            const field = e.target.dataset.field;
+            const val = parseFloat(e.target.value);
+            if (!isNaN(val) && val > 0) {
+              state.slots[idx][field] = val;
+              updateAllDisplays();
+            }
+          });
+        });
+      }
+
+      // =========================================================================
+      // 7. INTERACTIVE HTML5 CANVAS CHART
+      // =========================================================================
+      const chartPad = { top: 18, right: 16, bottom: 26, left: 48 };
+
+      function drawChart() {
+        const canvas = el.profileCanvas;
+        const container = el.chartContainer;
+        if (!canvas || !container || !state.slots.length) return;
+
+        const rect = container.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const W = rect.width;
+        const H = rect.height;
+        const plotW = W - chartPad.left - chartPad.right;
+        const plotH = H - chartPad.top - chartPad.bottom;
+
+        // Clear
+        ctx.clearRect(0, 0, W, H);
+
+        // Precompute remaining grams & per-layer grams arrays for layers 1..maxLayer
+        const N = state.maxLayer;
+        const remG = new Float64Array(N + 1);
+        const layerG = new Float64Array(N + 1);
+        let maxRemG = 0;
+        let maxLayerG = 0;
+
+        for (let l = 1; l <= N; l++) {
+          let rg = 0;
+          let lg = 0;
+          for (let i = 0; i < state.slots.length; i++) {
+            const s = state.slots[i];
+            const remMm = Math.max(0, s.totalMm - s.prefixMm[l - 1]);
+            rg += mmToGrams(remMm, s.diameter, s.density);
+            lg += mmToGrams(Math.max(0, s.layerMm[l]), s.diameter, s.density);
+          }
+          remG[l] = rg;
+          layerG[l] = lg;
+          if (rg > maxRemG) maxRemG = rg;
+          if (lg > maxLayerG) maxLayerG = lg;
+        }
+        if (maxRemG <= 0) maxRemG = 1;
+        if (maxLayerG <= 0) maxLayerG = 1;
+
+        const xForLayer = (l) => chartPad.left + (N > 1 ? ((l - 1) / (N - 1)) * plotW : 0);
+        const yForRem = (g) => chartPad.top + plotH - (g / maxRemG) * plotH;
+
+        // Horizontal grid lines & Y-axis labels
+        ctx.strokeStyle = '#262b36';
+        ctx.lineWidth = 1;
+        ctx.fillStyle = '#6b7280';
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+
+        const gridSteps = 4;
+        for (let i = 0; i <= gridSteps; i++) {
+          const val = (maxRemG / gridSteps) * i;
+          const y = yForRem(val);
+          ctx.beginPath();
+          ctx.moveTo(chartPad.left, y);
+          ctx.lineTo(W - chartPad.right, y);
+          ctx.stroke();
+          ctx.fillText(`${val.toFixed(0)}g`, chartPad.left - 6, y);
+        }
+
+        // Per-layer extrusion bars (scaled to bottom 45% of plot height)
+        const barW = Math.max(1, plotW / N);
+        ctx.fillStyle = 'rgba(0, 174, 66, 0.22)';
+        for (let l = 1; l <= N; l++) {
+          const bh = (layerG[l] / maxLayerG) * (plotH * 0.45);
+          const x = xForLayer(l) - barW / 2;
+          ctx.fillRect(x, chartPad.top + plotH - bh, Math.max(1, barW - 0.5), bh);
+        }
+
+        // Remaining grams area gradient + line
+        const grad = ctx.createLinearGradient(0, chartPad.top, 0, chartPad.top + plotH);
+        grad.addColorStop(0, 'rgba(0, 174, 66, 0.28)');
+        grad.addColorStop(1, 'rgba(0, 174, 66, 0.0)');
+
+        ctx.beginPath();
+        ctx.moveTo(xForLayer(1), yForRem(remG[1]));
+        for (let l = 2; l <= N; l++) {
+          ctx.lineTo(xForLayer(l), yForRem(remG[l]));
+        }
+        ctx.strokeStyle = '#00AE42';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Fill under curve
+        ctx.lineTo(xForLayer(N), chartPad.top + plotH);
+        ctx.lineTo(xForLayer(1), chartPad.top + plotH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // X-axis labels
+        ctx.fillStyle = '#6b7280';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        const xTicks = [1, Math.round(N * 0.25), Math.round(N * 0.5), Math.round(N * 0.75), N];
+        const uniqueTicks = Array.from(new Set(xTicks)).filter(t => t >= 1 && t <= N);
+        uniqueTicks.forEach(t => {
+          ctx.fillText(`L${t}`, xForLayer(t), chartPad.top + plotH + 8);
+        });
+
+        // Vertical crosshair for currentLayer
+        const cx = xForLayer(state.currentLayer);
+        const cy = yForRem(remG[state.currentLayer]);
+
+        ctx.save();
+        ctx.strokeStyle = '#e5e7eb';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, chartPad.top);
+        ctx.lineTo(cx, chartPad.top + plotH);
+        ctx.stroke();
+        ctx.restore();
+
+        // Active point dot
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#00AE42';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        // Floating pill label near crosshair
+        const labelText = `L${state.currentLayer}: ${remG[state.currentLayer].toFixed(1)}g`;
+        ctx.font = 'bold 10px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(labelText).width + 12;
+        const lx = Math.min(Math.max(chartPad.left + 2, cx - tw / 2), W - chartPad.right - tw - 2);
+        const ly = Math.max(chartPad.top + 2, cy - 24);
+
+        ctx.fillStyle = '#161920';
+        ctx.strokeStyle = '#00AE42';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(lx, ly, tw, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labelText, lx + tw / 2, ly + 9);
+      }
+
+      // Canvas pointer scrubbing (mouse & touch)
+      let isScrubbing = false;
+      function scrubFromClientX(clientX) {
+        const rect = el.profileCanvas.getBoundingClientRect();
+        const plotW = rect.width - chartPad.left - chartPad.right;
+        const relX = Math.max(0, Math.min(plotW, clientX - rect.left - chartPad.left));
+        const ratio = plotW > 0 ? relX / plotW : 0;
+        const targetLayer = Math.round(1 + ratio * (state.maxLayer - 1));
+        setLayer(targetLayer);
+      }
+
+      el.profileCanvas.addEventListener('pointerdown', (e) => {
+        isScrubbing = true;
+        el.profileCanvas.setPointerCapture(e.pointerId);
+        scrubFromClientX(e.clientX);
+      });
+      el.profileCanvas.addEventListener('pointermove', (e) => {
+        if (isScrubbing) scrubFromClientX(e.clientX);
+      });
+      el.profileCanvas.addEventListener('pointerup', () => { isScrubbing = false; });
+      el.profileCanvas.addEventListener('pointercancel', () => { isScrubbing = false; });
+
+      window.addEventListener('resize', () => {
+        if (!el.dashboard.classList.contains('hidden')) drawChart();
+      });
+
+      // =========================================================================
+      // 8. SYNTHETIC SAMPLE GENERATOR (DUAL-MATERIAL BAMBU G-CODE)
+      // =========================================================================
+      async function loadSampleData() {
+        hideBanner();
+        state.fileName = 'sample_dual_material_plate_1.gcode';
+        state.zipInstance = null;
+        state.activePlate = '';
+        el.plateSelectorWrap.classList.add('hidden');
+        el.dropzoneSection.classList.remove('hidden');
+        setProgress(10, 'Generating synthetic Bambu G-code...', state.fileName);
+
+        const totalLayers = 220;
+        const lines = [
+          '; HEADER_BLOCK_START',
+          '; BambuStudio 01.10.01.50',
+          '; total filament length [mm] : 64250.00',
+          '; total filament weight [g] : 191.65',
+          '; HEADER_BLOCK_END',
+          'M83 ; relative extrusion',
+          'M620 S0A',
+          'T0',
+        ];
+
+        for (let l = 1; l <= totalLayers; l++) {
+          lines.push(`; CHANGE_LAYER`);
+          lines.push(`; layer num/total_layer_count: ${l}/${totalLayers}`);
+          // Simulate wider base, tapered body, and occasional accent color on slot 1
+          const baseExtrusion = l <= 15 ? 420 : (l <= 140 ? 310 - (l - 15) * 0.6 : 210 - (l - 140) * 1.1);
+          const s0Mm = Math.max(40, baseExtrusion * 0.78);
+          lines.push(`M620 S0A`);
+          lines.push(`T0`);
+          lines.push(`G1 X100 Y100 E${(s0Mm * 0.5).toFixed(3)}`);
+          lines.push(`G1 X140 Y140 E${(s0Mm * 0.5).toFixed(3)}`);
+
+          if (l >= 30 && l <= 190) {
+            const s1Mm = Math.max(15, baseExtrusion * 0.22);
+            lines.push(`M620 S1A`);
+            lines.push(`T1`);
+            lines.push(`G1 X120 Y120 E${s1Mm.toFixed(3)}`);
+          }
+        }
+
+        lines.push('; EXECUTABLE_BLOCK_END');
+        lines.push('; CONFIG_BLOCK_START');
+        lines.push('; filament_type = PLA;PLA');
+        lines.push('; filament_colour = #2B2D2F;#00AE42');
+        lines.push('; filament_diameter = 1.75,1.75');
+        lines.push('; filament_density = 1.24,1.24');
+        lines.push('; CONFIG_BLOCK_END');
+
+        const text = lines.join('\n');
+        const encoder = new TextEncoder();
+        const buffer = encoder.encode(text).buffer;
+        state.fileSize = buffer.byteLength;
+
+        const parsed = await parseBufferInWorker(buffer);
+        applyParsedData(parsed);
+        el.spoolMeasured.value = '385';
+        updateAllDisplays();
+      }
+
+      // =========================================================================
+      // 9. EVENT LISTENERS
+      // =========================================================================
+      el.dropzoneSection.addEventListener('click', () => el.fileInput.click());
+      el.fileInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
+        e.target.value = '';
+      });
+
+      ['dragenter', 'dragover'].forEach(evt => {
+        el.dropzoneSection.addEventListener(evt, (e) => {
+          e.preventDefault();
+          el.dropzoneSection.classList.add('border-bambu', 'bg-bambu/5');
+        });
+      });
+      ['dragleave', 'drop'].forEach(evt => {
+        el.dropzoneSection.addEventListener(evt, (e) => {
+          e.preventDefault();
+          el.dropzoneSection.classList.remove('border-bambu', 'bg-bambu/5');
+        });
+      });
+      el.dropzoneSection.addEventListener('drop', (e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleFile(e.dataTransfer.files[0]);
+        }
+      });
+
+      el.btnSample.addEventListener('click', loadSampleData);
+      el.btnNewFile.addEventListener('click', () => {
+        el.dashboard.classList.add('hidden');
+        el.dropzoneSection.classList.remove('hidden');
+        el.btnNewFile.classList.add('hidden');
+        resetDropzoneUI();
+      });
+      el.plateSelect.addEventListener('change', (e) => loadPlateFromZip(e.target.value));
+      el.statusBannerClose.addEventListener('click', hideBanner);
+
+      el.layerSlider.addEventListener('input', (e) => setLayer(parseInt(e.target.value, 10)));
+      el.layerInput.addEventListener('change', (e) => setLayer(parseInt(e.target.value, 10) || 1));
+
+      document.querySelectorAll('.nudge-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const delta = parseInt(btn.dataset.nudge, 10);
+          setLayer(state.currentLayer + delta);
+        });
+      });
+
+      el.spoolMeasured.addEventListener('input', () => updateAllDisplays());
+      el.spoolTare.addEventListener('input', () => {
+        document.querySelectorAll('.tare-preset').forEach(b => {
+          b.classList.remove('border-bambu/50', 'text-bambu');
+          b.classList.add('border-borderSubtle', 'text-gray-300');
+        });
+        updateAllDisplays();
+      });
+
+      document.querySelectorAll('.tare-preset').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tare-preset').forEach(b => {
+            b.classList.remove('border-bambu/50', 'text-bambu');
+            b.classList.add('border-borderSubtle', 'text-gray-300');
+          });
+          btn.classList.remove('border-borderSubtle', 'text-gray-300');
+          btn.classList.add('border-bambu/50', 'text-bambu');
+
+          if (btn.dataset.tare === 'custom') {
+            el.spoolTare.focus();
+            el.spoolTare.select();
+          } else {
+            el.spoolTare.value = btn.dataset.tare;
+            updateAllDisplays();
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
