@@ -106,6 +106,35 @@
 </head>
 <body class="min-h-screen antialiased selection:bg-bambu/30 selection:text-white">
 
+  <!-- Global Drag-Over Overlay (active when dragging a file anywhere on the window) -->
+  <div id="globalDragOverlay" class="hidden fixed inset-0 z-50 bg-bg/90 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
+    <div class="w-full max-w-lg rounded-2xl border-2 border-dashed border-bambu bg-surface/95 p-10 text-center shadow-2xl space-y-3">
+      <div class="w-14 h-14 mx-auto rounded-xl bg-bambu/15 border border-bambu/40 flex items-center justify-center text-bambu">
+        <svg class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="17 8 12 3 7 8"></polyline>
+          <line x1="12" y1="3" x2="12" y2="15"></line>
+        </svg>
+      </div>
+      <p class="text-base font-semibold text-white">Drop to analyze G-code</p>
+      <p class="text-xs text-gray-400 font-mono">.gcode &middot; .gcode.3mf &middot; .3mf</p>
+    </div>
+  </div>
+
+  <!-- Parsing Progress Overlay -->
+  <div id="parseOverlay" class="hidden fixed inset-0 z-40 bg-bg/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-surface border border-borderSubtle rounded-xl p-6 shadow-2xl space-y-3">
+      <div class="flex items-center justify-between text-xs font-mono">
+        <span id="overlayProgressLabel" class="text-gray-200 font-medium">Reading file...</span>
+        <span id="overlayProgressPct" class="text-bambu font-semibold tabular-nums">0%</span>
+      </div>
+      <div class="w-full h-2.5 bg-bg rounded-full overflow-hidden border border-borderSubtle">
+        <div id="overlayProgressBar" class="h-full bg-bambu transition-all duration-100" style="width: 0%"></div>
+      </div>
+      <p id="overlayProgressSub" class="text-[11px] text-gray-400 font-mono truncate"></p>
+    </div>
+  </div>
+
   <!-- Main App Container -->
   <div class="max-w-7xl mx-auto px-3 sm:px-5 lg:px-6 py-4 sm:py-6 space-y-4">
 
@@ -240,7 +269,7 @@
           </div>
           <div class="mt-1 flex items-center justify-between text-xs font-mono tabular-nums">
             <span id="metricRemMeters" class="text-white font-semibold">0.00 m</span>
-            <span id="metricTotalSub" class="text-gray-500">of 0.00 g</span>
+            <span id="metricTotalSub" class="text-gray-500">of 0.00 m</span>
           </div>
         </div>
 
@@ -434,14 +463,16 @@
        ========================================================================= -->
   <script id="gcode-worker" type="javascript/worker">
     /**
-     * Core Bambu / Orca / Prusa / Cura G-code parser.
-     * Supports both synchronous Web Worker execution and async chunked main-thread fallback.
+     * Streaming Bambu / Orca / Prusa / Cura G-code parser.
+     * Uses indexOf('\n') over 4MB decoded chunks to avoid large split() arrays,
+     * tracks Bambu HEADER/CONFIG/EXECUTABLE block flags explicitly, and performs
+     * a fast Z-height fallback pass if zero layer markers are found.
      */
     function createGcodeParser(buffer) {
       const t0 = performance.now();
       const bytes = new Uint8Array(buffer);
       const totalBytes = bytes.length;
-      const decoder = new TextDecoder('utf-8');
+      const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks
 
       // Metadata defaults
       let densities = [1.24];
@@ -452,137 +483,174 @@
       let headerTotalM = null;
       let headerTotalLayers = null;
 
-      // Parser state
+      // Explicit block state flags (Bambu puts HEADER + CONFIG before EXECUTABLE)
+      let inHeader = false;
       let inConfig = false;
-      let layer = 0;
+      let endedExecutable = false;
+
+      // Extrusion & layer tracking state
+      let layer = 0; // Layer 0 stores pre-layer-1 extrusion (prime/purge lines)
       let maxLayer = 0;
       let changeLayerCount = 0;
       let sawExplicitLayer = false;
-      let curaZeroBased = false;
       let relative = true; // Bambu Studio defaults to M83 relative extrusion
       let lastE = 0.0;
       let slot = 0;
-      let currentZ = 0.0;
 
       // Diagnostics counters
       let totalLines = 0;
       let extrusionMoves = 0;
       let countLayerComment = 0;
       let countM73 = 0;
-      let countM991 = 0;
       let countChangeLayer = 0;
       let countCuraLayer = 0;
 
       // Per-layer, per-slot extrusion map: Map<slotId, Array<number>>
       const slotLayerMm = new Map();
-      // Z-height fallback map: Map<zKey, Map<slotId, number>>
-      const zBucketMm = new Map();
 
-      function addExtrusion(sIdx, lyr, delta) {
-        let arr = slotLayerMm.get(sIdx);
+      function addSlotLayer(map, sIdx, lyr, delta) {
+        let arr = map.get(sIdx);
         if (!arr) {
           arr = [];
-          slotLayerMm.set(sIdx, arr);
+          map.set(sIdx, arr);
         }
         arr[lyr] = (arr[lyr] || 0) + delta;
-
-        // Also record by rounded positive Z height for Z-height fallback
-        if (currentZ > 0) {
-          const zKey = Math.round(currentZ * 1000) / 1000;
-          let zMap = zBucketMm.get(zKey);
-          if (!zMap) {
-            zMap = new Map();
-            zBucketMm.set(zKey, zMap);
-          }
-          zMap.set(sIdx, (zMap.get(sIdx) || 0) + delta);
-        }
       }
 
       // Regexes (preserved verbatim inside type="javascript/worker")
       const reNum = /\d+(?:\.\d+)?/g;
+      const reMove = /^G[0-3](?!\d)/i;
+      const reG92 = /^G92(?!\d)/i;
+      const reM83 = /^M83(?!\d)/i;
+      const reM82 = /^M82(?!\d)/i;
+      const reE = /(?:^|[\s\dA-DF-Za-df-z])E([+-]?(?:\d+\.?\d*|\.\d+))/i;
+      const reZ = /(?:^|[\s\dA-Ya-y])Z([+-]?(?:\d+\.?\d*|\.\d+))/i;
+      const reTool = /^T(\d+)\b/i;
+      const reM620 = /^M620(?!\.\d)\b.*\bS(\d+)/i;
+
       const reLayerComment = /^;\s*layer\s+num\/total_layer_count\s*:\s*(\d+)\s*\/\s*(\d+)/i;
       const reTotalLayerHeader = /^;\s*total\s+layer\s+number\s*[:=]\s*(\d+)/i;
       const reCuraLayer = /^;\s*LAYER\s*:\s*(\d+)/i;
       const reM73 = /^M73\b.*\bL(\d+)\b/i;
-      const reM991 = /^M991\b.*\bS0\b.*\bP(\d+)\b/i;
-      const reE = /\bE([+-]?\d*\.?\d+)/;
-      const reZ = /\bZ([+-]?\d*\.?\d+)/;
-      const reTool = /^T(\d+)\b/;
-      const reM620 = /^M620\b.*\bS(\d+)/i;
-      const reDensity = /^;\s*filament_density\s*[:=]/i;
-      const reDiameter = /^;\s*filament_diameter\s*[:=]/i;
+
+      const reDensity = /^;\s*filament_density\s*[:=]\s*(.+)$/i;
+      const reDiameter = /^;\s*filament_diameter\s*[:=]\s*(.+)$/i;
       const reType = /^;\s*filament_type\s*[:=]\s*(.+)$/i;
       const reColour = /^;\s*filament_colour\s*[:=]\s*(.+)$/i;
-      const reTotalWeight = /^;\s*total\s+filament\s+weight/i;
-      const reTotalLength = /^;\s*total\s+filament\s+length/i;
+      const reTotalWeight = /^;\s*total\s+filament\s+weight\b.*[:=]\s*(.+)$/i;
+      const reTotalLength = /^;\s*total\s+filament\s+length\b.*[:=]\s*(.+)$/i;
+
+      function updateBlockFlags(s) {
+        if (s.startsWith('; HEADER_BLOCK_START')) {
+          inHeader = true;
+          return true;
+        }
+        if (s.startsWith('; HEADER_BLOCK_END')) {
+          inHeader = false;
+          return true;
+        }
+        if (s.startsWith('; CONFIG_BLOCK_START')) {
+          inConfig = true;
+          return true;
+        }
+        if (s.startsWith('; CONFIG_BLOCK_END')) {
+          inConfig = false;
+          return true;
+        }
+        if (s.startsWith('; EXECUTABLE_BLOCK_START')) {
+          inHeader = false;
+          inConfig = false;
+          endedExecutable = false;
+          return true;
+        }
+        if (s.startsWith('; EXECUTABLE_BLOCK_END')) {
+          endedExecutable = true;
+          return true;
+        }
+        return false;
+      }
 
       function processLine(raw) {
         totalLines++;
         const s = raw.trim();
         if (!s) return;
 
-        // Enter config block: stop accumulating E moves, keep scanning metadata
-        if (s.startsWith('; EXECUTABLE_BLOCK_END') || s.startsWith('; CONFIG_BLOCK_START')) {
-          inConfig = true;
-          return;
-        }
-
-        // Comment lines
+        // Comment lines: block flags, metadata (always extracted), and layer comments
         if (s.charCodeAt(0) === 59) { // ';'
-          if (reDensity.test(s)) {
-            const m = s.match(reNum);
-            if (m && m.length) densities = m.map(Number);
+          if (updateBlockFlags(s)) return;
+
+          // Always extract metadata regardless of block
+          let m = s.match(reDensity);
+          if (m) {
+            const nums = m[1].match(reNum);
+            if (nums && nums.length) densities = nums.map(Number);
             return;
           }
-          if (reDiameter.test(s)) {
-            const m = s.match(reNum);
-            if (m && m.length) diameters = m.map(Number);
+          m = s.match(reDiameter);
+          if (m) {
+            const nums = m[1].match(reNum);
+            if (nums && nums.length) diameters = nums.map(Number);
             return;
           }
-          if (reType.test(s)) {
-            const m = s.match(reType);
-            if (m) types = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+          m = s.match(reType);
+          if (m) {
+            const vals = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+            if (vals.length) types = vals;
             return;
           }
-          if (reColour.test(s)) {
-            const m = s.match(reColour);
-            if (m) colours = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+          m = s.match(reColour);
+          if (m) {
+            const vals = m[1].split(/[;,]/).map(v => v.trim().replace(/^"|"$/g, '')).filter(Boolean);
+            if (vals.length) colours = vals;
             return;
           }
-          if (reTotalWeight.test(s)) {
-            const m = s.match(reNum);
-            if (m && m.length) headerTotalG = m.reduce((acc, v) => acc + parseFloat(v), 0);
+          m = s.match(reTotalWeight);
+          if (m) {
+            const nums = m[1].match(reNum);
+            if (nums && nums.length) headerTotalG = nums.reduce((acc, v) => acc + parseFloat(v), 0);
             return;
           }
-          if (reTotalLength.test(s)) {
-            const m = s.match(reNum);
-            if (m && m.length) {
-              const sum = m.reduce((acc, v) => acc + parseFloat(v), 0);
+          m = s.match(reTotalLength);
+          if (m) {
+            const nums = m[1].match(reNum);
+            if (nums && nums.length) {
+              const sum = nums.reduce((acc, v) => acc + parseFloat(v), 0);
               headerTotalM = /\[mm\]/i.test(s) ? sum / 1000 : (sum > 5000 ? sum / 1000 : sum);
             }
             return;
           }
-          const tlh = s.match(reTotalLayerHeader);
-          if (tlh) {
-            headerTotalLayers = parseInt(tlh[1], 10);
+          m = s.match(reTotalLayerHeader);
+          if (m) {
+            headerTotalLayers = parseInt(m[1], 10);
             return;
           }
 
-          if (inConfig) return;
+          // Skip layer parsing inside header/config/post-executable blocks
+          if (inHeader || inConfig || endedExecutable) return;
 
-          // 1. Bambu explicit layer comment: ; layer num/total_layer_count: <N>/<Total>
-          const lm = s.match(reLayerComment);
-          if (lm) {
+          // 1. Bambu explicit layer comment: ; layer num/total_layer_count: <N>/<T>
+          m = s.match(reLayerComment);
+          if (m) {
             sawExplicitLayer = true;
             countLayerComment++;
-            layer = parseInt(lm[1], 10);
+            layer = parseInt(m[1], 10);
             if (layer > maxLayer) maxLayer = layer;
-            const tot = parseInt(lm[2], 10);
+            const tot = parseInt(m[2], 10);
             if (tot > 0) headerTotalLayers = tot;
             return;
           }
 
-          // 2. Bambu / Orca / Prusa layer boundary markers
+          // 2. Cura 0-based ;LAYER:<N> -> N + 1
+          m = s.match(reCuraLayer);
+          if (m) {
+            sawExplicitLayer = true;
+            countCuraLayer++;
+            layer = parseInt(m[1], 10) + 1;
+            if (layer > maxLayer) maxLayer = layer;
+            return;
+          }
+
+          // 3. Counter markers (only increment layer if no explicit layer marker seen)
           if (s === '; CHANGE_LAYER' || s === ';LAYER_CHANGE') {
             changeLayerCount++;
             countChangeLayer++;
@@ -593,22 +661,11 @@
             return;
           }
 
-          // 3. Cura / Klipper ;LAYER:<N>
-          const cm = s.match(reCuraLayer);
-          if (cm) {
-            sawExplicitLayer = true;
-            countCuraLayer++;
-            const rawL = parseInt(cm[1], 10);
-            if (rawL === 0) curaZeroBased = true;
-            layer = curaZeroBased ? rawL + 1 : rawL;
-            if (layer > maxLayer) maxLayer = layer;
-            return;
-          }
-
           return;
         }
 
-        if (inConfig) return;
+        // Skip executable commands while inside header, config, or after EXECUTABLE_BLOCK_END
+        if (inHeader || inConfig || endedExecutable) return;
 
         // Strip inline comment
         const semi = s.indexOf(';');
@@ -616,33 +673,26 @@
         if (!code) return;
 
         const c0 = code.charCodeAt(0);
-        if (c0 === 71) { // 'G'
-          const c1 = code.charCodeAt(1);
-          if ((c1 === 48 || c1 === 49 || c1 === 50 || c1 === 51) && code.charCodeAt(2) === 32) {
-            // G0 / G1 / G2 / G3
-            const zm = code.match(reZ);
-            if (zm) {
-              const zVal = parseFloat(zm[1]);
-              if (!isNaN(zVal) && zVal >= 0) currentZ = zVal;
-            }
+        if (c0 === 71 || c0 === 103) { // 'G' or 'g'
+          if (reMove.test(code)) {
             const em = code.match(reE);
             if (em) {
               const val = parseFloat(em[1]);
               const delta = relative ? val : (val - lastE);
               if (!relative) lastE = val;
               extrusionMoves++;
-              addExtrusion(slot, layer, delta);
+              addSlotLayer(slotLayerMm, slot, layer, delta);
             }
-          } else if (code.startsWith('G92')) {
+          } else if (reG92.test(code)) {
             const em = code.match(reE);
             if (em) lastE = parseFloat(em[1]);
           }
-        } else if (c0 === 77) { // 'M'
-          if (code.startsWith('M83')) {
+        } else if (c0 === 77 || c0 === 109) { // 'M' or 'm'
+          if (reM83.test(code)) {
             relative = true;
-          } else if (code.startsWith('M82')) {
+          } else if (reM82.test(code)) {
             relative = false;
-          } else if (code.startsWith('M73')) {
+          } else if (code.length >= 3 && (code.charCodeAt(1) === 55 && code.charCodeAt(2) === 51)) { // M73
             const m73 = code.match(reM73);
             if (m73) {
               sawExplicitLayer = true;
@@ -650,93 +700,215 @@
               layer = parseInt(m73[1], 10);
               if (layer > maxLayer) maxLayer = layer;
             }
-          } else if (code.startsWith('M991')) {
-            // Bambu 0-based layer notify: M991 S0 P<N> -> layer N + 1
-            const m991 = code.match(reM991);
-            if (m991) {
-              sawExplicitLayer = true;
-              countM991++;
-              layer = parseInt(m991[1], 10) + 1;
-              if (layer > maxLayer) maxLayer = layer;
-            }
-          } else if (code.startsWith('M620')) {
+          } else if (code.length >= 4 && code.charCodeAt(1) === 54 && code.charCodeAt(2) === 50 && code.charCodeAt(3) === 48) { // M620
             const m620 = code.match(reM620);
             if (m620) {
               const sVal = parseInt(m620[1], 10);
               if (sVal < 32) slot = sVal; // Ignore S255 unload
             }
           }
-        } else if (c0 === 84) { // 'T'
+        } else if (c0 === 84 || c0 === 116) { // 'T' or 't'
           const tm = code.match(reTool);
           if (tm) {
             const tVal = parseInt(tm[1], 10);
-            if (tVal < 32) slot = tVal; // Ignore T255, T1000, etc.
+            if (tVal < 32) slot = tVal; // Ignore T255, T1000+
           }
         }
       }
 
-      const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks
+      // Streaming indexOf('\n') chunk reader state
+      const decoder = new TextDecoder('utf-8');
       let offset = 0;
       let leftover = '';
-      let lastPct = -1;
 
       function stepChunk(onProgress) {
+        if (totalBytes === 0) return true;
         if (offset >= totalBytes) {
-          if (leftover) {
-            processLine(leftover);
+          if (leftover.length > 0) {
+            const lastLine = leftover.charCodeAt(leftover.length - 1) === 13 ? leftover.slice(0, -1) : leftover;
+            processLine(lastLine);
             leftover = '';
           }
           return true;
         }
-        const end = Math.min(offset + CHUNK_SIZE, totalBytes);
-        const chunkText = decoder.decode(bytes.subarray(offset, end), { stream: end < totalBytes });
-        const combined = leftover + chunkText;
-        const lines = combined.split(/\r?\n/);
-        leftover = end < totalBytes ? lines.pop() : '';
 
-        for (let i = 0; i < lines.length; i++) {
-          processLine(lines[i]);
+        const end = Math.min(offset + CHUNK_SIZE, totalBytes);
+        const isLast = end >= totalBytes;
+        const chunkText = decoder.decode(bytes.subarray(offset, end), { stream: !isLast });
+        const combined = leftover + chunkText;
+        const len = combined.length;
+
+        let pos = 0;
+        while (true) {
+          const nl = combined.indexOf('\n', pos);
+          if (nl === -1) {
+            leftover = combined.slice(pos);
+            break;
+          }
+          const lineEnd = (nl > pos && combined.charCodeAt(nl - 1) === 13) ? nl - 1 : nl;
+          processLine(combined.slice(pos, lineEnd));
+          pos = nl + 1;
+
+          if (totalLines % 50000 === 0 && onProgress) {
+            const approxBytes = offset + Math.floor((pos / len) * (end - offset));
+            onProgress(Math.min(99, Math.floor((approxBytes / totalBytes) * 100)), totalLines);
+          }
         }
 
         offset = end;
-        const pct = Math.floor((offset / totalBytes) * 100);
-        if (pct !== lastPct) {
-          lastPct = pct;
-          if (onProgress) onProgress(pct);
+        if (isLast && leftover.length > 0) {
+          const lastLine = leftover.charCodeAt(leftover.length - 1) === 13 ? leftover.slice(0, -1) : leftover;
+          processLine(lastLine);
+          leftover = '';
         }
-        return offset >= totalBytes;
+
+        if (isLast && onProgress) {
+          onProgress(100, totalLines);
+        }
+        return isLast;
+      }
+
+      /**
+       * Fast Z-height fallback pass: runs only when zero layer markers were found
+       * across the entire file. Infers layer transitions from distinct positive Z
+       * heights observed on extruding moves.
+       */
+      function runZFallbackPass() {
+        const fbDecoder = new TextDecoder('utf-8');
+        let fbOffset = 0;
+        let fbLeftover = '';
+        let fbInHeader = false;
+        let fbInConfig = false;
+        let fbEndedExec = false;
+        let fbRelative = true;
+        let fbLastE = 0.0;
+        let fbSlot = 0;
+        let currentZ = 0.0;
+        let activeZKey = 0;
+
+        const zBucketMm = new Map(); // Map<zKey, Map<slotId, number>>
+        const preLayerMm = new Map(); // Map<slotId, number>
+
+        function processFallbackLine(raw) {
+          const s = raw.trim();
+          if (!s) return;
+          if (s.charCodeAt(0) === 59) {
+            if (s.startsWith('; HEADER_BLOCK_START')) fbInHeader = true;
+            else if (s.startsWith('; HEADER_BLOCK_END')) fbInHeader = false;
+            else if (s.startsWith('; CONFIG_BLOCK_START')) fbInConfig = true;
+            else if (s.startsWith('; CONFIG_BLOCK_END')) fbInConfig = false;
+            else if (s.startsWith('; EXECUTABLE_BLOCK_START')) { fbInHeader = false; fbInConfig = false; fbEndedExec = false; }
+            else if (s.startsWith('; EXECUTABLE_BLOCK_END')) fbEndedExec = true;
+            return;
+          }
+          if (fbInHeader || fbInConfig || fbEndedExec) return;
+
+          const semi = s.indexOf(';');
+          const code = semi >= 0 ? s.slice(0, semi).trim() : s;
+          if (!code) return;
+
+          const c0 = code.charCodeAt(0);
+          if (c0 === 71 || c0 === 103) {
+            if (reMove.test(code)) {
+              const zm = code.match(reZ);
+              if (zm) {
+                const zVal = parseFloat(zm[1]);
+                if (!isNaN(zVal) && zVal >= 0) currentZ = zVal;
+              }
+              const em = code.match(reE);
+              if (em) {
+                const val = parseFloat(em[1]);
+                const delta = fbRelative ? val : (val - fbLastE);
+                if (!fbRelative) fbLastE = val;
+
+                if (delta > 0 && currentZ > 0) {
+                  activeZKey = Math.round(currentZ * 1000) / 1000;
+                }
+                if (activeZKey > 0) {
+                  let zMap = zBucketMm.get(activeZKey);
+                  if (!zMap) {
+                    zMap = new Map();
+                    zBucketMm.set(activeZKey, zMap);
+                  }
+                  zMap.set(fbSlot, (zMap.get(fbSlot) || 0) + delta);
+                } else {
+                  preLayerMm.set(fbSlot, (preLayerMm.get(fbSlot) || 0) + delta);
+                }
+              }
+            } else if (reG92.test(code)) {
+              const em = code.match(reE);
+              if (em) fbLastE = parseFloat(em[1]);
+            }
+          } else if (c0 === 77 || c0 === 109) {
+            if (reM83.test(code)) fbRelative = true;
+            else if (reM82.test(code)) fbRelative = false;
+            else if (code.length >= 4 && code.charCodeAt(1) === 54 && code.charCodeAt(2) === 50 && code.charCodeAt(3) === 48) {
+              const m620 = code.match(reM620);
+              if (m620) {
+                const sVal = parseInt(m620[1], 10);
+                if (sVal < 32) fbSlot = sVal;
+              }
+            }
+          } else if (c0 === 84 || c0 === 116) {
+            const tm = code.match(reTool);
+            if (tm) {
+              const tVal = parseInt(tm[1], 10);
+              if (tVal < 32) fbSlot = tVal;
+            }
+          }
+        }
+
+        while (fbOffset < totalBytes) {
+          const end = Math.min(fbOffset + CHUNK_SIZE, totalBytes);
+          const isLast = end >= totalBytes;
+          const combined = fbLeftover + fbDecoder.decode(bytes.subarray(fbOffset, end), { stream: !isLast });
+          let pos = 0;
+          while (true) {
+            const nl = combined.indexOf('\n', pos);
+            if (nl === -1) {
+              fbLeftover = combined.slice(pos);
+              break;
+            }
+            const lineEnd = (nl > pos && combined.charCodeAt(nl - 1) === 13) ? nl - 1 : nl;
+            processFallbackLine(combined.slice(pos, lineEnd));
+            pos = nl + 1;
+          }
+          fbOffset = end;
+        }
+        if (fbLeftover.length > 0) {
+          const lastLine = fbLeftover.charCodeAt(fbLeftover.length - 1) === 13 ? fbLeftover.slice(0, -1) : fbLeftover;
+          processFallbackLine(lastLine);
+        }
+
+        const sortedZs = Array.from(zBucketMm.keys()).sort((a, b) => a - b);
+        const rebuilt = new Map();
+        preLayerMm.forEach((mm, sIdx) => addSlotLayer(rebuilt, sIdx, 0, mm));
+        for (let i = 0; i < sortedZs.length; i++) {
+          const zMap = zBucketMm.get(sortedZs[i]);
+          const lyr = i + 1;
+          zMap.forEach((mm, sIdx) => addSlotLayer(rebuilt, sIdx, lyr, mm));
+        }
+        return { rebuilt, count: sortedZs.length };
       }
 
       function finalize() {
         let markerSource = 'None (single layer)';
         let finalSlotLayerMm = slotLayerMm;
 
-        if (maxLayer > 1) {
+        if (sawExplicitLayer || changeLayerCount > 0) {
           const sources = [];
           if (countLayerComment > 0) sources.push('; layer num/total_layer_count');
           if (countM73 > 0) sources.push('M73 L<N>');
-          if (countM991 > 0) sources.push('M991 S0 P<N>');
           if (countCuraLayer > 0) sources.push(';LAYER:<N>');
           if (!sawExplicitLayer && countChangeLayer > 0) sources.push('; CHANGE_LAYER / ;LAYER_CHANGE');
           markerSource = sources.length ? sources.join(' + ') : 'Explicit layer markers';
-        } else if (zBucketMm.size > 1) {
-          // Final Z-height fallback: reconstruct layers from sorted distinct positive Z heights
-          const sortedZs = Array.from(zBucketMm.keys()).sort((a, b) => a - b);
-          maxLayer = sortedZs.length;
-          finalSlotLayerMm = new Map();
-          for (let i = 0; i < sortedZs.length; i++) {
-            const zMap = zBucketMm.get(sortedZs[i]);
-            const lyr = i + 1;
-            zMap.forEach((mm, sIdx) => {
-              let arr = finalSlotLayerMm.get(sIdx);
-              if (!arr) {
-                arr = [];
-                finalSlotLayerMm.set(sIdx, arr);
-              }
-              arr[lyr] = (arr[lyr] || 0) + mm;
-            });
+        } else if (extrusionMoves > 0) {
+          const fb = runZFallbackPass();
+          if (fb.count > 0) {
+            maxLayer = fb.count;
+            finalSlotLayerMm = fb.rebuilt;
+            markerSource = 'Z-height fallback (' + fb.count + ' distinct Z heights)';
           }
-          markerSource = 'Z-height fallback (' + sortedZs.length + ' distinct Z heights)';
         }
 
         if (maxLayer < 1) maxLayer = 1;
@@ -750,12 +922,13 @@
           const suffixMm = new Float64Array(maxLayer + 2);
           let totalMm = 0;
 
+          // Include layer 0 (prime/purge) in totalMm so Computed matches slicer header
           for (let l = 0; l <= maxLayer; l++) {
             const v = rawArr[l] || 0;
             layerMm[l] = v;
             totalMm += v;
           }
-          // Precompute suffix sums: suffixMm[l] = total extruded mm from layer l through maxLayer
+          // Precompute suffix sums: suffixMm[l] = total extruded mm from layer l..maxLayer (inclusive)
           let rem = 0;
           for (let l = maxLayer; l >= 0; l--) {
             rem += layerMm[l];
@@ -798,7 +971,7 @@
       self.onmessage = function(e) {
         const { buffer } = e.data;
         const parser = createGcodeParser(buffer);
-        while (!parser.stepChunk(pct => self.postMessage({ type: 'progress', pct }))) {
+        while (!parser.stepChunk((pct, lines) => self.postMessage({ type: 'progress', pct, lines }))) {
           // Process synchronously inside worker thread
         }
         const data = parser.finalize();
@@ -835,6 +1008,13 @@
       // 2. DOM REFERENCES
       // =========================================================================
       const el = {
+        globalDragOverlay: document.getElementById('globalDragOverlay'),
+        parseOverlay: document.getElementById('parseOverlay'),
+        overlayProgressLabel: document.getElementById('overlayProgressLabel'),
+        overlayProgressPct: document.getElementById('overlayProgressPct'),
+        overlayProgressBar: document.getElementById('overlayProgressBar'),
+        overlayProgressSub: document.getElementById('overlayProgressSub'),
+
         dropzoneSection: document.getElementById('dropzoneSection'),
         dropzoneIdle: document.getElementById('dropzoneIdle'),
         dropzoneProgress: document.getElementById('dropzoneProgress'),
@@ -930,15 +1110,25 @@
       }
 
       function setProgress(pct, label, sub = '') {
+        const clamped = Math.min(100, Math.max(0, pct));
+        const pctText = `${Math.round(clamped)}%`;
+
+        el.parseOverlay.classList.remove('hidden');
+        el.overlayProgressBar.style.width = `${clamped}%`;
+        el.overlayProgressPct.textContent = pctText;
+        if (label) el.overlayProgressLabel.textContent = label;
+        el.overlayProgressSub.textContent = sub;
+
         el.dropzoneIdle.classList.add('hidden');
         el.dropzoneProgress.classList.remove('hidden');
-        el.progressBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-        el.progressPct.textContent = `${Math.round(pct)}%`;
+        el.progressBar.style.width = `${clamped}%`;
+        el.progressPct.textContent = pctText;
         if (label) el.progressLabel.textContent = label;
         el.progressSub.textContent = sub;
       }
 
       function resetDropzoneUI() {
+        el.parseOverlay.classList.add('hidden');
         el.dropzoneProgress.classList.add('hidden');
         el.dropzoneIdle.classList.remove('hidden');
       }
@@ -957,9 +1147,12 @@
             const parser = createGcodeParser(arrayBuffer);
 
             function nextTick() {
-              const done = parser.stepChunk(pct => setProgress(pct, 'Parsing G-code (main thread)...', state.fileName));
+              const done = parser.stepChunk((pct, lines) => {
+                const sub = lines ? `${state.fileName} (${lines.toLocaleString()} lines)` : state.fileName;
+                setProgress(pct, 'Parsing G-code (Main Thread)...', sub);
+              });
               if (done) {
-                state.engine = 'Main-Thread Chunked Fallback';
+                state.engine = 'Main Thread';
                 resolve(parser.finalize());
               } else {
                 setTimeout(nextTick, 0);
@@ -987,7 +1180,6 @@
             workerUrl = URL.createObjectURL(blob);
             worker = new Worker(workerUrl);
           } catch (err) {
-            // SecurityError or Worker unavailable on local file:// origin -> fallback cleanly
             if (workerUrl) URL.revokeObjectURL(workerUrl);
             parseBufferMainThread(arrayBuffer).then(resolve).catch(reject);
             return;
@@ -998,7 +1190,8 @@
 
           worker.onmessage = (e) => {
             if (e.data.type === 'progress') {
-              setProgress(e.data.pct, 'Parsing G-code...', state.fileName);
+              const sub = e.data.lines ? `${state.fileName} (${e.data.lines.toLocaleString()} lines)` : state.fileName;
+              setProgress(e.data.pct, 'Parsing G-code...', sub);
             } else if (e.data.type === 'done') {
               URL.revokeObjectURL(workerUrl);
               worker.terminate();
@@ -1011,11 +1204,9 @@
             URL.revokeObjectURL(workerUrl);
             worker.terminate();
             activeWorker = null;
-            // Fallback to main thread if worker fails at runtime
             parseBufferMainThread(arrayBuffer).then(resolve).catch(reject);
           };
 
-          // Pass a copy/transfer only when worker is ready; keep fallback safe by not detaching if needed
           worker.postMessage({ buffer: arrayBuffer });
         });
       }
@@ -1194,7 +1385,7 @@
         // Summary cards
         el.metricRemGrams.textContent = m.remG.toFixed(2);
         el.metricRemMeters.textContent = `${(m.remMm / 1000).toFixed(2)} m`;
-        el.metricTotalSub.textContent = `of ${m.totalG.toFixed(2)} g`;
+        el.metricTotalSub.textContent = `of ${(m.totalMm / 1000).toFixed(2)} m`;
 
         el.metricUsedGrams.textContent = m.usedG.toFixed(2);
         el.metricUsedMeters.textContent = `${(m.usedMm / 1000).toFixed(2)} m`;
@@ -1258,14 +1449,18 @@
           el.sanityHeader.textContent = `${state.headerTotalG.toFixed(2)} g`;
           const diffG = compG - state.headerTotalG;
           const pct = state.headerTotalG > 0 ? (diffG / state.headerTotalG) * 100 : 0;
+          const absPct = Math.abs(pct);
           el.sanityVarianceBadge.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
 
-          if (Math.abs(pct) <= 2.5) {
+          if (absPct <= 5) {
             el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-bambu/15 border border-bambu/40 text-bambu tabular-nums';
-            el.sanityNote.textContent = 'Matches slicer header within tolerance.';
-          } else {
+            el.sanityNote.textContent = 'Matches slicer header within ±5% tolerance.';
+          } else if (absPct <= 15) {
             el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-amberWarn/15 border border-amberWarn/40 text-amberWarn tabular-nums';
-            el.sanityNote.textContent = 'Variance may reflect AMS purge/flush or density override.';
+            el.sanityNote.textContent = 'Variance may reflect AMS flush/purge or density override.';
+          } else {
+            el.sanityVarianceBadge.className = 'font-mono text-[10px] px-1.5 py-0.5 rounded bg-redDeficit/15 border border-redDeficit/40 text-redDeficit tabular-nums';
+            el.sanityNote.textContent = 'High variance: check AMS purge volume or filament density.';
           }
         } else {
           el.sanityHeader.textContent = 'N/A';
@@ -1327,190 +1522,7 @@
       }
 
       // =========================================================================
-      // 7. INTERACTIVE HTML5 CANVAS CHART
-      // =========================================================================
-      const chartPad = { top: 18, right: 16, bottom: 26, left: 48 };
-
-      function drawChart() {
-        const canvas = el.profileCanvas;
-        const container = el.chartContainer;
-        if (!canvas || !container || !state.slots.length) return;
-
-        const rect = container.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) return;
-
-        const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.floor(rect.width * dpr);
-        canvas.height = Math.floor(rect.height * dpr);
-
-        const ctx = canvas.getContext('2d');
-        ctx.scale(dpr, dpr);
-
-        const W = rect.width;
-        const H = rect.height;
-        const plotW = W - chartPad.left - chartPad.right;
-        const plotH = H - chartPad.top - chartPad.bottom;
-
-        ctx.clearRect(0, 0, W, H);
-
-        const N = state.maxLayer;
-        const remG = new Float64Array(N + 1);
-        const layerG = new Float64Array(N + 1);
-        let maxRemG = 0;
-        let maxLayerG = 0;
-
-        for (let l = 1; l <= N; l++) {
-          let rg = 0;
-          let lg = 0;
-          for (let i = 0; i < state.slots.length; i++) {
-            const s = state.slots[i];
-            rg += mmToGrams(Math.max(0, s.suffixMm[l] || 0), s.diameter, s.density);
-            lg += mmToGrams(Math.max(0, s.layerMm[l] || 0), s.diameter, s.density);
-          }
-          remG[l] = rg;
-          layerG[l] = lg;
-          if (rg > maxRemG) maxRemG = rg;
-          if (lg > maxLayerG) maxLayerG = lg;
-        }
-        if (maxRemG <= 0) maxRemG = 1;
-        if (maxLayerG <= 0) maxLayerG = 1;
-
-        const xForLayer = (l) => chartPad.left + (N > 1 ? ((l - 1) / (N - 1)) * plotW : plotW / 2);
-        const yForRem = (g) => chartPad.top + plotH - (g / maxRemG) * plotH;
-
-        // Grid lines & Y-axis labels
-        ctx.strokeStyle = '#262b36';
-        ctx.lineWidth = 1;
-        ctx.fillStyle = '#6b7280';
-        ctx.font = '10px "JetBrains Mono", monospace';
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-
-        const gridSteps = 4;
-        for (let i = 0; i <= gridSteps; i++) {
-          const val = (maxRemG / gridSteps) * i;
-          const y = yForRem(val);
-          ctx.beginPath();
-          ctx.moveTo(chartPad.left, y);
-          ctx.lineTo(W - chartPad.right, y);
-          ctx.stroke();
-          ctx.fillText(`${val.toFixed(0)}g`, chartPad.left - 6, y);
-        }
-
-        // Per-layer extrusion bars
-        const barW = Math.max(1, plotW / N);
-        ctx.fillStyle = 'rgba(0, 174, 66, 0.22)';
-        for (let l = 1; l <= N; l++) {
-          const bh = (layerG[l] / maxLayerG) * (plotH * 0.45);
-          const x = xForLayer(l) - barW / 2;
-          ctx.fillRect(x, chartPad.top + plotH - bh, Math.max(1, barW - 0.5), bh);
-        }
-
-        // Remaining grams curve & gradient fill
-        const grad = ctx.createLinearGradient(0, chartPad.top, 0, chartPad.top + plotH);
-        grad.addColorStop(0, 'rgba(0, 174, 66, 0.28)');
-        grad.addColorStop(1, 'rgba(0, 174, 66, 0.0)');
-
-        ctx.beginPath();
-        ctx.moveTo(xForLayer(1), yForRem(remG[1]));
-        for (let l = 2; l <= N; l++) {
-          ctx.lineTo(xForLayer(l), yForRem(remG[l]));
-        }
-        ctx.strokeStyle = '#00AE42';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.lineTo(xForLayer(N), chartPad.top + plotH);
-        ctx.lineTo(xForLayer(1), chartPad.top + plotH);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        // X-axis labels
-        ctx.fillStyle = '#6b7280';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'top';
-        const xTicks = [1, Math.round(N * 0.25), Math.round(N * 0.5), Math.round(N * 0.75), N];
-        Array.from(new Set(xTicks)).filter(t => t >= 1 && t <= N).forEach(t => {
-          ctx.fillText(`L${t}`, xForLayer(t), chartPad.top + plotH + 8);
-        });
-
-        // Vertical cursor for current layer
-        const cx = xForLayer(state.currentLayer);
-        const cy = yForRem(remG[state.currentLayer]);
-
-        ctx.save();
-        ctx.strokeStyle = '#e5e7eb';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.moveTo(cx, chartPad.top);
-        ctx.lineTo(cx, chartPad.top + plotH);
-        ctx.stroke();
-        ctx.restore();
-
-        // Active dot
-        ctx.beginPath();
-        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#00AE42';
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = '#ffffff';
-        ctx.stroke();
-
-        // Floating pill label
-        const labelText = `L${state.currentLayer}: ${remG[state.currentLayer].toFixed(1)}g`;
-        ctx.font = 'bold 10px "JetBrains Mono", monospace';
-        const tw = ctx.measureText(labelText).width + 12;
-        const lx = Math.min(Math.max(chartPad.left + 2, cx - tw / 2), W - chartPad.right - tw - 2);
-        const ly = Math.max(chartPad.top + 2, cy - 24);
-
-        ctx.fillStyle = '#161920';
-        ctx.strokeStyle = '#00AE42';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        if (ctx.roundRect) {
-          ctx.roundRect(lx, ly, tw, 18, 4);
-        } else {
-          ctx.rect(lx, ly, tw, 18);
-        }
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(labelText, lx + tw / 2, ly + 9);
-      }
-
-      // Pointer scrubbing
-      let isScrubbing = false;
-      function scrubFromClientX(clientX) {
-        if (state.maxLayer <= 1) return;
-        const rect = el.profileCanvas.getBoundingClientRect();
-        const plotW = rect.width - chartPad.left - chartPad.right;
-        const relX = Math.max(0, Math.min(plotW, clientX - rect.left - chartPad.left));
-        const ratio = plotW > 0 ? relX / plotW : 0;
-        setLayer(Math.round(1 + ratio * (state.maxLayer - 1)));
-      }
-
-      el.profileCanvas.addEventListener('pointerdown', (e) => {
-        isScrubbing = true;
-        el.profileCanvas.setPointerCapture(e.pointerId);
-        scrubFromClientX(e.clientX);
-      });
-      el.profileCanvas.addEventListener('pointermove', (e) => {
-        if (isScrubbing) scrubFromClientX(e.clientX);
-      });
-      el.profileCanvas.addEventListener('pointerup', () => { isScrubbing = false; });
-      el.profileCanvas.addEventListener('pointercancel', () => { isScrubbing = false; });
-
-      window.addEventListener('resize', () => {
-        if (!el.dashboard.classList.contains('hidden')) drawChart();
-      });
-
-      // =========================================================================
-      // 8. SYNTHETIC SAMPLE PRINT GENERATOR
+      // 8. SYNTHETIC SAMPLE PRINT GENERATOR (Real Bambu Block Order)
       // =========================================================================
       async function loadSamplePrint() {
         hideBanner();
@@ -1518,55 +1530,73 @@
         state.zipInstance = null;
         state.activePlate = '';
         el.plateSelectorWrap.classList.add('hidden');
-        el.dropzoneSection.classList.remove('hidden');
         setProgress(10, 'Generating sample Bambu G-code...', state.fileName);
 
-        const totalLayers = 220;
-        const lines = [
-          '; HEADER_BLOCK_START',
-          '; BambuStudio 01.10.01.50',
-          '; total layer number: 220',
-          '; total filament length [mm] : 64250.00',
-          '; total filament weight [g] : 191.65',
-          '; HEADER_BLOCK_END',
+        const totalLayers = 250;
+        const execLines = [
+          '; EXECUTABLE_BLOCK_START',
           'M83 ; relative extrusion',
           'M620 S0A',
           'T0',
+          '; Pre-layer-1 prime line (stored in layer 0)',
+          'G1 Z0.20 X20 Y10 E18.500',
         ];
 
-        for (let l = 1; l <= totalLayers; l++) {
-          lines.push(`; CHANGE_LAYER`);
-          lines.push(`; layer num/total_layer_count: ${l}/${totalLayers}`);
-          lines.push(`M73 L${l}`);
-          const baseExtrusion = l <= 15 ? 420 : (l <= 140 ? 310 - (l - 15) * 0.6 : 210 - (l - 140) * 1.1);
-          const s0Mm = Math.max(40, baseExtrusion * 0.78);
-          lines.push(`M620 S0A`);
-          lines.push(`T0`);
-          lines.push(`G1 Z${(l * 0.2).toFixed(2)} X100 Y100 E${(s0Mm * 0.5).toFixed(3)}`);
-          lines.push(`G1 X140 Y140 E${(s0Mm * 0.5).toFixed(3)}`);
+        let s0TotalMm = 18.5;
+        let s1TotalMm = 0;
 
-          if (l >= 30 && l <= 190) {
-            const s1Mm = Math.max(15, baseExtrusion * 0.22);
-            lines.push(`M620 S1A`);
-            lines.push(`T1`);
-            lines.push(`G1 X120 Y120 E${s1Mm.toFixed(3)}`);
+        for (let l = 1; l <= totalLayers; l++) {
+          execLines.push(`; CHANGE_LAYER`);
+          execLines.push(`; Z_HEIGHT: ${(l * 0.2).toFixed(2)}`);
+          execLines.push(`; layer num/total_layer_count: ${l}/${totalLayers}`);
+          execLines.push(`M73 L${l}`);
+          const baseExtrusion = l <= 20 ? 440 : (l <= 160 ? 330 - (l - 20) * 0.55 : 220 - (l - 160) * 1.0);
+          const s0Mm = Math.max(45, +(baseExtrusion * 0.78).toFixed(3));
+          const halfS0 = +(s0Mm * 0.5).toFixed(3);
+          const remHalfS0 = +(s0Mm - halfS0).toFixed(3);
+          s0TotalMm += halfS0 + remHalfS0;
+
+          execLines.push(`M620 S0A`);
+          execLines.push(`T0`);
+          execLines.push(`G1 Z${(l * 0.2).toFixed(2)} X100 Y100 E${halfS0.toFixed(3)}`);
+          execLines.push(`G1 X140 Y140 E${remHalfS0.toFixed(3)}`);
+
+          if (l >= 35 && l <= 215) {
+            const s1Mm = Math.max(15, +(baseExtrusion * 0.22).toFixed(3));
+            s1TotalMm += s1Mm;
+            execLines.push(`M620 S1A`);
+            execLines.push(`T1`);
+            execLines.push(`G1 X120 Y120 E${s1Mm.toFixed(3)}`);
           }
         }
+        execLines.push('; EXECUTABLE_BLOCK_END');
 
-        lines.push('; EXECUTABLE_BLOCK_END');
-        lines.push('; CONFIG_BLOCK_START');
-        lines.push('; filament_type = PLA;PLA');
-        lines.push('; filament_colour = #2B2D2F;#00AE42');
-        lines.push('; filament_diameter = 1.75,1.75');
-        lines.push('; filament_density = 1.24,1.24');
-        lines.push('; CONFIG_BLOCK_END');
+        const totalLenMm = s0TotalMm + s1TotalMm;
+        const totalWeightG = mmToGrams(s0TotalMm, 1.75, 1.13) + mmToGrams(s1TotalMm, 1.75, 1.24);
+
+        // Real Bambu Studio order: HEADER_BLOCK -> CONFIG_BLOCK -> EXECUTABLE_BLOCK
+        const lines = [
+          '; HEADER_BLOCK_START',
+          '; BambuStudio 01.10.01.50',
+          `; total layer number: ${totalLayers}`,
+          `; total filament length [mm] : ${totalLenMm.toFixed(2)}`,
+          `; total filament weight [g] : ${totalWeightG.toFixed(2)}`,
+          '; HEADER_BLOCK_END',
+          '; CONFIG_BLOCK_START',
+          '; filament_type = ASA;PLA',
+          '; filament_colour = #2B2D2F;#00AE42',
+          '; filament_diameter = 1.75,1.75',
+          '; filament_density = 1.13,1.24',
+          '; CONFIG_BLOCK_END',
+          ...execLines,
+        ];
 
         const buffer = new TextEncoder().encode(lines.join('\r\n')).buffer;
         state.fileSize = buffer.byteLength;
 
         const parsed = await parseBuffer(buffer);
         applyParsedData(parsed);
-        el.spoolMeasured.value = '385';
+        el.spoolMeasured.value = '410';
         updateAllDisplays();
       }
 
@@ -1593,6 +1623,38 @@
       });
       el.dropzoneSection.addEventListener('drop', (e) => {
         if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleFile(e.dataTransfer.files[0]);
+        }
+      });
+
+      // Global window drag-and-drop overlay (works even after a file is loaded)
+      let globalDragCounter = 0;
+      window.addEventListener('dragenter', (e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+          e.preventDefault();
+          globalDragCounter++;
+          if (!el.dashboard.classList.contains('hidden')) {
+            el.globalDragOverlay.classList.remove('hidden');
+          }
+        }
+      });
+      window.addEventListener('dragover', (e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+          e.preventDefault();
+        }
+      });
+      window.addEventListener('dragleave', () => {
+        globalDragCounter = Math.max(0, globalDragCounter - 1);
+        if (globalDragCounter === 0) {
+          el.globalDragOverlay.classList.add('hidden');
+        }
+      });
+      window.addEventListener('drop', (e) => {
+        e.preventDefault();
+        globalDragCounter = 0;
+        el.globalDragOverlay.classList.add('hidden');
+        if (e.target.closest('#dropzoneSection')) return;
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
           handleFile(e.dataTransfer.files[0]);
         }
       });
