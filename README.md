@@ -45,6 +45,11 @@ Designed for the classic mid-print question: *"My print is on layer 142 of 310 �
 - **Bambu Speed Mode Compensation** — supports **Silent (`50%`)**, **Standard (`100%`)**, **Sport (`124%`)**, and **Ludicrous (`166%`)** speed multipliers.
 - **Seamless Re-Sync & Background Catch-Up** — nudge or scrub the layer at any time to re-anchor live tracking, and automatically catch up via `visibilitychange` when returning from a background tab.
 
+### Model Thumbnail & On-Demand 3D Toolpath Preview
+- **Automatic Embedded Thumbnail** — extracts and displays the slicer-rendered plate thumbnail from `.3mf` / `.gcode.3mf` archives (`Metadata/plate_<N>.png`, updating automatically when switching plates) or embedded Base64 PNG/JPEG thumbnails from plain `.gcode` headers, with a click-to-enlarge lightbox.
+- **On-Demand Interactive 3D View** — zero memory or GPU overhead until you click **3D View**. Streams and decimates extruded toolpaths (including `G2`/`G3` arcs) in the background Web Worker and renders a rotatable, pannable, zoomable WebGL preview (with automatic 2D Canvas fallback) colored by AMS slot and sliced live at your **Current Layer**.
+- **3D Slicing Modes, Projection & Camera Presets** — switch between **Split** (printed layers + highlighted active layer + remaining ghost), **Remaining** (unprinted filament still to go), and **Printed** (completed layers only), toggle between **Perspective** and **Orthographic** projection, and jump to `Iso`, `Top`, `Front`, or `Side` camera presets.
+
 ### Interactive Filament Profile Chart
 - Native HiDPI HTML5 `<canvas>` visualizing **remaining filament (g)** as a curve and **per-layer consumption (g)** as bars across the entire print.
 - **Click or drag directly on the chart** (mouse or touch) to scrub through layers with zero lag.
