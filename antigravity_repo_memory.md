@@ -22,8 +22,8 @@ A single-file, 100% client-side web application (`bambu_filament_calculator.html
   - Tailwind CSS (`cdn.tailwindcss.com`) with dark industrial palette (`#0f1115` bg, `#161920` surface, `#00AE42` Bambu green).
   - Google Fonts (`Inter`, `JetBrains Mono`).
   - JSZip `3.10.1` for extracting `Metadata/plate_*.gcode` from `.3mf` / `.gcode.3mf` archives.
-- **Charting:** Native HTML5 `<canvas id="profile-chart">` with `ResizeObserver`, HiDPI scaling, column downsampling, and direct pointer scrubbing.
-- **Background Parsing:** Embedded in `<script id="gcode-worker" type="javascript/worker">`, launched via `Blob` URL with a `ping`/`pong` handshake before transferring the `ArrayBuffer`, and automatic main-thread chunked fallback if Web Workers are blocked (e.g., strict `file://` origins).
+- **Charting & 3D Preview:** Native HTML5 `<canvas id="profile-chart">` with `ResizeObserver`, HiDPI scaling, column downsampling, and direct pointer scrubbing; plus default embedded slicer thumbnails (`.3mf` `Metadata/plate_N.png` and plain `.gcode` `; thumbnail begin ... end`) with lightbox, and an on-demand zero-dependency WebGL1 (with 2D Canvas fallback) 3D toolpath preview synced to `currentLayer`.
+- **Background Parsing:** Embedded in `<script id="gcode-worker" type="javascript/worker">`, launched via `Blob` URL with a `ping`/`pong` handshake before transferring the `ArrayBuffer`, and automatic main-thread chunked fallback if Web Workers are blocked (e.g., strict `file://` origins). Supports both default filament/time parsing (`createGcodeParser`) and on-demand 3D geometry extraction (`createGeometryExtractor`, `mode: 'geometry'`).
 
 ## Hard Rules & Parser Invariants (Do Not Regress)
 1. **Keep Worker Code Out of Template Literals:** Never embed the Web Worker inside a JS backtick string—regex backslashes (`\d`, `\s`, `\b`, `\r`, `\n`) get stripped. Keep it in `<script id="gcode-worker" type="javascript/worker">`.
@@ -47,6 +47,7 @@ A single-file, 100% client-side web application (`bambu_filament_calculator.html
 
 ## Implemented Features (Current State)
 - **File Ingestion:** Click-to-browse, dropzone, global window drag-and-drop overlay, `.gcode`/`.gcode.3mf`/`.3mf` parsing, multi-plate dropdown selector, parsing progress overlay, and a 250-layer multi-material **Load Sample Print** generator.
+- **Model Thumbnail & On-Demand 3D View:** Automatically extracts embedded plate thumbnails from `.3mf` (`Metadata/plate_<N>.png`, etc.) or Base64 thumbnails from `.gcode` headers (`; thumbnail begin ... ; thumbnail end`) with click-to-enlarge lightbox. Clicking **3D View** extracts toolpaths on demand in the worker (with adaptive chord simplification + 2x stride compaction capped at 360k segments) and renders a rotatable/pannable/zoomable WebGL1 (or 2D fallback) preview with **Split (Printed + Ghost)**, **Remaining**, and **Printed** modes synced live to the Current Layer & Realtime Tracking.
 - **Layer Navigation:** Numeric input, range slider, `-10 / -1 / +1 / +10` nudge buttons, and click/drag scrubbing directly on the profile chart.
 - **Filament & Sanity Readouts:** Remaining (g & m), Already Used (g & m), Percent Remaining progress bar, Sanity Check vs. header weight (`<=5%` green, `<=15%` amber, `>15%` red), and editable per-slot diameter/density breakdown table.
 - **Time Readouts:** Time Remaining, Estimated Local Finish Time (with `TODAY`/`TOMORROW`/date pill, refreshed every 15s), Current Layer Time, and Average Layer Time.
